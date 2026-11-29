@@ -20,6 +20,7 @@ import { adminFrom, adminSelectAll } from '@/app/lib/admin-db';
 import { withPeriod } from '@/app/lib/finance/period';
 import { getAdminSokhId } from '@/app/lib/admin-config';
 import { isIncomeItem } from '@/app/lib/budget-items';
+import { EXPENSE_CATEGORIES } from '@/app/lib/finance/expense-categories';
 
 interface BudgetItem { id: number; category: string; amount: number; month: number; year: number; description: string; type?: string; name?: string; }
 interface Payment { id: number; resident_id: number; amount: number; description: string; paid_at: string; period_year: number; period_month: number; }
@@ -29,11 +30,8 @@ interface Payable { id: number; vendor: string; category: string; amount: number
 interface Org { name: string; address: string | null; phone: string | null; monthly_fee: number | null; }
 
 const categoryLabels: Record<string, string> = {
-  cleaning: 'Цэвэрлэгээ', elevator: 'Лифт', security: 'Харуул', repair: 'Засвар',
-  electricity: 'Цахилгаан', water: 'Ус', heating: 'Дулаан', garden: 'Тохижилт',
-  reserve: 'Нөөц сан', insurance: 'Даатгал', salary: 'Цалин', garbage: 'Хог ачуулалт',
-  supplies: 'Материал, хэрэгсэл', bank_fee: 'Банкны шимтгэл', sms: 'Мсж / мэдэгдэл', software: 'Програм хангамж',
-  parking_income: 'Зогсоолын орлого', other: 'Бусад',
+  ...Object.fromEntries(EXPENSE_CATEGORIES.map((c) => [c.value, c.label])),
+  parking_income: 'Зогсоолын орлого',
 };
 const months = ['1-р сар','2-р сар','3-р сар','4-р сар','5-р сар','6-р сар','7-р сар','8-р сар','9-р сар','10-р сар','11-р сар','12-р сар'];
 const money = (n: number) => `${Math.round(n).toLocaleString()}₮`;

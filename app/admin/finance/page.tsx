@@ -8,6 +8,7 @@ import { getAdminSokhId } from '@/app/lib/admin-config';
 import { residentDueDate } from '@/app/lib/resident-billing/due-date';
 import * as XLSX from 'xlsx';
 import { isIncomeItem } from '@/app/lib/budget-items';
+import { EXPENSE_CATEGORIES } from '@/app/lib/finance/expense-categories';
 
 type Tab = 'overview' | 'income' | 'expenses' | 'budget' | 'invoices' | 'reserve' | 'debts' | 'payables' | 'annual';
 
@@ -21,25 +22,8 @@ interface ReserveEntry { id: number; type: string; amount: number; description: 
 // Өглөг — СӨХ ХЭНД өртэй (авлагын эсрэг тал). supabase-payables-migration.sql
 interface Payable { id: number; vendor: string; category: string; amount: number; paid_amount: number; due_date: string | null; status: string; paid_at: string | null; description: string; }
 
-const categoryOptions = [
-  { value: 'cleaning', label: 'Цэвэрлэгээ', icon: '🧹', color: '#3B82F6' },
-  { value: 'elevator', label: 'Лифт', icon: '🛗', color: '#8B5CF6' },
-  { value: 'security', label: 'Харуул', icon: '💂', color: '#EF4444' },
-  { value: 'repair', label: 'Засвар', icon: '🔧', color: '#F59E0B' },
-  { value: 'electricity', label: 'Цахилгаан', icon: '⚡', color: '#10B981' },
-  { value: 'water', label: 'Ус', icon: '💧', color: '#06B6D4' },
-  { value: 'heating', label: 'Дулаан', icon: '🔥', color: '#F97316' },
-  { value: 'garden', label: 'Тохижилт', icon: '🌳', color: '#22C55E' },
-  { value: 'reserve', label: 'Нөөц сан', icon: '🏦', color: '#6366F1' },
-  { value: 'insurance', label: 'Даатгал', icon: '🛡', color: '#EC4899' },
-  { value: 'salary', label: 'Цалин', icon: '👷', color: '#0EA5E9' },
-  { value: 'garbage', label: 'Хог ачуулалт', icon: '🗑', color: '#78716C' },
-  { value: 'supplies', label: 'Материал, хэрэгсэл', icon: '🧰', color: '#A16207' },
-  { value: 'bank_fee', label: 'Банкны шимтгэл', icon: '🏧', color: '#64748B' },
-  { value: 'sms', label: 'Мсж / мэдэгдэл', icon: '💬', color: '#0D9488' },
-  { value: 'software', label: 'Програм хангамж', icon: '💻', color: '#7C3AED' },
-  { value: 'other', label: 'Бусад', icon: '📋', color: '#9CA3AF' },
-];
+// Нийтлэг жагсаалт — банкны хуулгын зарлагын импорт, тайлангуудтай ижил (НДШ, татвар, гэрээт ажил орсон)
+const categoryOptions = EXPENSE_CATEGORIES;
 
 const months = ['1-р сар','2-р сар','3-р сар','4-р сар','5-р сар','6-р сар','7-р сар','8-р сар','9-р сар','10-р сар','11-р сар','12-р сар'];
 const getCat = (c: string) => categoryOptions.find(o => o.value === c) || categoryOptions[categoryOptions.length - 1];

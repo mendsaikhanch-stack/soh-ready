@@ -6,6 +6,8 @@ import { adminFrom } from '@/app/lib/admin-db';
 import { getAdminSokhId } from '@/app/lib/admin-config';
 import Field from '@/app/components/Field';
 import { UNIT_SCHEMES, resolveUnitReference, type UnitScheme } from '@/app/lib/bank-sms/unit-address';
+import { num, parseDate, HEADER_SCAN_ROWS, localDay } from '@/app/lib/finance/statement-parse';
+import ExpenseImport from './ExpenseImport';
 
 /** Банкны гүйлгээний код: SX1234567, XB0012345, QPAY 200000786215243 */
 const txnCodes = (text: string): string[] =>
@@ -67,43 +69,6 @@ const HEADER_HINTS: Record<ColumnKey, string[]> = {
   ref: ['гүйлгээний дугаар', 'баримтын дугаар', 'дансны хуулгын дугаар', 'ref', 'reference', 'txn'],
 };
 
-const num = (v: unknown) => {
-  const n = Number(String(v ?? '').replace(/[^\d.-]/g, ''));
-  return Number.isFinite(n) ? n : 0;
-};
-
-// Банкны хуулгын огноо: Excel-ийн тоо, «2026.11.27 14:05», «27.11.2026», «2026-11-27T…».
-// `new Date('27.11.2026')` хүчингүй болдог тул огноогүй мөрүүд олон өдрийн хуулгад
-// ижил түлхүүртэй болж давхцдаг байв.
-const parseDate = (v: unknown): string | null => {
-  if (v === null || v === undefined || v === '') return null;
-  if (typeof v === 'number') {
-    const d = new Date(Date.UTC(1899, 11, 30) + v * 86400000);
-    return isNaN(d.getTime()) ? null : d.toISOString();
-  }
-  const s = String(v).trim();
-  const time = (h?: string, mi?: string, se?: string) => [Number(h || 0), Number(mi || 0), Number(se || 0)] as const;
-  let m = s.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
-  if (m) {
-    const d = new Date(+m[1], +m[2] - 1, +m[3], ...time(m[4], m[5], m[6]));
-    return isNaN(d.getTime()) ? null : d.toISOString();
-  }
-  m = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
-  if (m) {
-    // Өдөр түрүүлдэг (27.11.2026); хоёр дахь нь 12-оос их бол сар түрүүлсэн (11/27/2026)
-    const [a, b] = [+m[1], +m[2]];
-    const [day, mon] = b > 12 ? [b, a] : [a, b];
-    const d = new Date(+m[3], mon - 1, day, ...time(m[4], m[5], m[6]));
-    return isNaN(d.getTime()) ? null : d.toISOString();
-  }
-  const d = new Date(s);
-  return isNaN(d.getTime()) ? null : d.toISOString();
-};
-
-const HEADER_SCAN_ROWS = 25;
-
-/** ISO → хэрэглэгчийн орон нутгийн «YYYY-MM-DD» (UTC-ээр таслахад өдөр хоцордог) */
-const localDay = (iso: string) => new Date(iso).toLocaleDateString('sv-SE');
 
 // Төрийн банкны и-биллингийн 16 оронт «Хэрэглэгчийн №»-г задална.
 // Бүтэц: угтвар(4) + хороо(2) + байр(4) + корпус(1) + хаалга/тоот(4) + өрх(1)
@@ -794,7 +759,8 @@ export default function AdminEBilling() {
           <div className="bg-white border rounded-xl p-5">
             <p className="text-sm text-gray-600 mb-3">
               Банкнаас ирсэн төлөлтийн тайлан эсвэл дансны хуулгыг оруулна уу (.xlsx / .csv).
-              Гүйлгээ бүрийг хэрэглэгчийн код, тоот, эсвэл гүйлгээний утган дахь тоотоор нь айлтай тулгана.
+              Орлогыг хэрэглэгчийн код, тоот, гүйлгээний утган дахь тоотоор айлтай тулгана;
+              зарлагыг ангиллаар нь зардлын бүртгэлд оруулна.
             </p>
             <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv" onChange={handleFile} className="hidden" />
             <button onClick={() => fileRef.current?.click()} className="px-5 py-2.5 bg-blue-600 text-white rounded-lg text-sm font-medium">
@@ -1000,6 +966,10 @@ export default function AdminEBilling() {
                   </button>
                 </div>
               </div>
+
+              {/* Нэг хуулгын зарлага → зардлын бүртгэл (санхүүгийн/татварын тайлангийн суурь) */}
+              <ExpenseImport rawRows={rawRows} headerRow={headerRow} dateCol={mapping.date}
+                memoCol={mapping.memo} refCol={mapping.ref} amountCol={mapping.amount} />
             </>
           )}
         </div>

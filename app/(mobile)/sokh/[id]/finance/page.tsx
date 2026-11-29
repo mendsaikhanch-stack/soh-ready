@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { supabase } from '@/app/lib/supabase';
 import { useAuth } from '@/app/lib/auth-context';
 import { isIncomeItem } from '@/app/lib/budget-items';
+import { EXPENSE_CATEGORIES } from '@/app/lib/finance/expense-categories';
 
 interface BudgetItem {
   id: number;
@@ -16,23 +17,8 @@ interface BudgetItem {
 }
 
 const categoryMap: Record<string, { label: string; icon: string; color: string }> = {
-  cleaning: { label: 'Цэвэрлэгээ', icon: '🧹', color: '#3B82F6' },
-  elevator: { label: 'Лифт', icon: '🛗', color: '#8B5CF6' },
-  security: { label: 'Харуул', icon: '💂', color: '#EF4444' },
-  repair: { label: 'Засвар', icon: '🔧', color: '#F59E0B' },
-  electricity: { label: 'Цахилгаан', icon: '⚡', color: '#10B981' },
-  water: { label: 'Ус', icon: '💧', color: '#06B6D4' },
-  heating: { label: 'Дулаан', icon: '🔥', color: '#F97316' },
-  garden: { label: 'Тохижилт', icon: '🌳', color: '#22C55E' },
-  reserve: { label: 'Нөөц сан', icon: '🏦', color: '#6366F1' },
-  insurance: { label: 'Даатгал', icon: '🛡', color: '#EC4899' },
-  garbage: { label: 'Хог ачуулалт', icon: '🗑️', color: '#22C55E' },
-  supplies: { label: 'Материал, хэрэгсэл', icon: '🧰', color: '#A16207' },
-  bank_fee: { label: 'Банкны шимтгэл', icon: '🏧', color: '#64748B' },
-  sms: { label: 'Мсж / мэдэгдэл', icon: '💬', color: '#0D9488' },
-  software: { label: 'Програм хангамж', icon: '💻', color: '#7C3AED' },
+  ...Object.fromEntries(EXPENSE_CATEGORIES.map((c) => [c.value, { label: c.label, icon: c.icon, color: c.color }])),
   parking_income: { label: 'Зогсоолын орлого', icon: '🚗', color: '#10B981' },
-  other: { label: 'Бусад', icon: '📋', color: '#9CA3AF' },
 };
 
 const months = ['1-р сар','2-р сар','3-р сар','4-р сар','5-р сар','6-р сар','7-р сар','8-р сар','9-р сар','10-р сар','11-р сар','12-р сар'];
