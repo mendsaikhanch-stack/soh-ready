@@ -1,4 +1,5 @@
-// /api/sokh-report?sokhId=&year=&month= — оршин суугчийн аппын «Зарцуулалтын тайлан».
+// /api/sokh-report?sokhId=&year=&month= — оршин суугчийн аппын «Сарын санхүүгийн тайлан».
+// /api/sokh-report?sokhId=&year=             — жилийн нэгтгэл (зөвхөн нийтлэгдсэн сарууд).
 //
 // Яагаад сервер тал вэ: өмнө нь апп өөрөө (anon client) тооцоолдог байсан —
 //   - айлын тоог residents-ийн БҮХ мөрөөр (баталгаажаагүй, давхар бүртгүүлснийг
@@ -6,7 +7,11 @@
 //   - орлогыг «айлын тоо × хураамж» гэж ТААМАГЛАДАГ байсан → бодит цуглуулалтаас
 //     хамаагүй их, «үлдэгдэл» нь хуурамчаар их харагдаж байв.
 // Оршин суугч бусдын төлбөрийг RLS-ээр харж чадахгүй тул нийлбэрийг энд бодно.
-// Зөвхөн НИЙЛБЭР буцаана — айл тус бүрийн мэдээлэл (хувийн) гарахгүй.
+//
+// 2026-11-29:
+//   - Тайлан тухайн сарын СҮҮЛИЙН ӨДӨР (UB)-өөс л харагдана (app/lib/finance/report-visibility.ts).
+//   - Зөвхөн АНГИЛЛЫН НИЙЛБЭР буцаана. Банкны хуулгаас орсон зардлын тайлбарт ажилчдын нэр,
+//     регистрийн дугаар байдаг тул гүйлгээ тус бүрийн тайлбарыг оршин суугчдад гаргахгүй.
 
 import { NextRequest, NextResponse } from 'next/server';
 import { periodKey } from '@/app/lib/finance/period';
@@ -14,6 +19,7 @@ import { supabaseAdmin } from '@/app/lib/supabase-admin';
 import { rateLimit } from '@/app/lib/rate-limit';
 import { clientIp } from '@/app/lib/council';
 import { isIncomeItem } from '@/app/lib/budget-items';
+import { isPublished, lastDayOf, latestPublished } from '@/app/lib/finance/report-visibility';
 
 const limiter = rateLimit({ name: 'sokh-report', windowMs: 60 * 1000, maxRequests: 30 });
 const PAGE = 1000;
@@ -28,6 +34,13 @@ async function allPages<T>(page: (from: number, to: number) => PromiseLike<{ dat
   }
 }
 
+type Item = { type: string | null; category: string | null; amount: number; year: number; month: number };
+
+const byCategory = (items: Item[]) => {
+  const m = new Map<string, number>();
+  for (const i of items) m.set(i.category || 'other', (m.get(i.category || 'other') || 0) + Number(i.amount));
+  return [...m.entries()].map(([category, amount]) => ({ category, amount })).sort((a, b) => b.amount - a.amount);
+};
 
 export async function GET(req: NextRequest) {
   const rl = limiter.check(clientIp(req));
@@ -35,11 +48,22 @@ export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
   const sokhId = parseInt(sp.get('sokhId') || '', 10);
   const year = parseInt(sp.get('year') || '', 10);
-  const month = parseInt(sp.get('month') || '', 10);
-  if (!sokhId || !year || !(month >= 1 && month <= 12)) {
-    return NextResponse.json({ error: 'sokhId, year, month шаардлагатай' }, { status: 400 });
+  const month = sp.get('month') ? parseInt(sp.get('month') || '', 10) : null;
+  if (!sokhId || !year || (month !== null && !(month >= 1 && month <= 12))) {
+    return NextResponse.json({ error: 'sokhId, year (month) шаардлагатай' }, { status: 400 });
   }
-  const target = year * 100 + month;
+  const latest = latestPublished();
+
+  // Нийтлэгдээгүй сар — тоо огт тооцохгүй, хэзээ гарахыг л хэлнэ
+  if (month !== null && !isPublished(year, month)) {
+    return NextResponse.json({ published: false, publishOn: lastDayOf(year, month), latest });
+  }
+  // Жилийн горимд зөвхөн нийтлэгдсэн сарууд
+  const months = month !== null ? [month] : Array.from({ length: 12 }, (_, i) => i + 1).filter((m) => isPublished(year, m));
+  if (!months.length) {
+    return NextResponse.json({ published: false, publishOn: lastDayOf(year, 1), latest });
+  }
+  const keys = new Set(months.map((m) => year * 100 + m));
 
   try {
     const { data: org } = await supabaseAdmin.from('sokh_organizations')
@@ -61,20 +85,33 @@ export async function GET(req: NextRequest) {
     }
 
     const [items, invoices] = await Promise.all([
-      allPages<{ type: string | null; category: string | null; amount: number; year: number; month: number }>((f, t) =>
+      allPages<Item>((f, t) =>
         supabaseAdmin.from('budget_items').select('type, category, amount, year, month').eq('sokh_id', sokhId).order('id').range(f, t)),
-      allPages<{ amount: number; paid_amount: number | null; status: string }>((f, t) =>
-        supabaseAdmin.from('invoices').select('amount, paid_amount, status').eq('sokh_id', sokhId).eq('year', year).eq('month', month).order('id').range(f, t)),
+      allPages<{ month: number; amount: number; paid_amount: number | null; status: string }>((f, t) =>
+        supabaseAdmin.from('invoices').select('month, amount, paid_amount, status').eq('sokh_id', sokhId).eq('year', year)
+          .in('month', months).order('id').range(f, t)),
     ]);
 
-    const collected = payments.filter((p) => periodKey(sokhId, p.paid_at) === target).reduce((s, p) => s + Number(p.amount), 0);
-    const monthItems = items.filter((i) => i.year * 100 + i.month === target);
-    const otherIncome = monthItems.filter(isIncomeItem).reduce((s, i) => s + Number(i.amount), 0);
-    const expense = monthItems.filter((i) => !isIncomeItem(i)).reduce((s, i) => s + Number(i.amount), 0);
+    const inPeriod = items.filter((i) => keys.has(i.year * 100 + i.month));
+    const incomeItems = inPeriod.filter(isIncomeItem);
+    const expenseItems = inPeriod.filter((i) => !isIncomeItem(i));
+    const collectedOf = (k: number) => payments.filter((p) => periodKey(sokhId, p.paid_at) === k).reduce((s, p) => s + Number(p.amount), 0);
 
-    // Дансны үлдэгдэл (сарын эцэст) — зөвхөн дарга эхний үлдэгдлээ огноотой нь
+    const series = months.map((m) => {
+      const k = year * 100 + m;
+      const mi = inPeriod.filter((i) => i.year * 100 + i.month === k);
+      return {
+        month: m,
+        income: collectedOf(k) + mi.filter(isIncomeItem).reduce((s, i) => s + Number(i.amount), 0),
+        expense: mi.filter((i) => !isIncomeItem(i)).reduce((s, i) => s + Number(i.amount), 0),
+      };
+    });
+    const collected = months.reduce((s, m) => s + collectedOf(year * 100 + m), 0);
+
+    // Дансны үлдэгдэл (сүүлийн нийтлэгдсэн сарын эцэст) — зөвхөн дарга эхний үлдэгдлээ огноотой нь
     // оруулсан үед. Эс бөгөөс «0-ээс эхэлсэн» дүн бодит данстай таарахгүй тул харуулахгүй.
     let cashEnd: number | null = null;
+    const target = year * 100 + months[months.length - 1];
     const openDate: string | null = org.opening_balance_date ?? null;
     if (openDate) {
       const [oy, om] = openDate.split('-').map(Number);
@@ -90,13 +127,20 @@ export async function GET(req: NextRequest) {
     }
 
     return NextResponse.json({
+      published: true,
+      latest,
+      orgName: org.name,
+      months,
       households,
       billed: invoices.reduce((s, i) => s + Number(i.amount || 0), 0),
       invoiceCount: invoices.length,
       paidCount: invoices.filter((i) => i.status === 'paid').length,
       collected,
-      otherIncome,
-      expense,
+      otherIncome: incomeItems.reduce((s, i) => s + Number(i.amount), 0),
+      otherIncomeByCategory: byCategory(incomeItems),
+      expense: expenseItems.reduce((s, i) => s + Number(i.amount), 0),
+      expenseByCategory: byCategory(expenseItems),
+      series,
       cashEnd,
       openingDate: openDate,
     });

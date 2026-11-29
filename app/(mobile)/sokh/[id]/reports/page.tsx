@@ -1,224 +1,257 @@
 'use client';
 
-import { useState, useEffect } from 'react';
-import { useParams, useRouter } from 'next/navigation';
-import { supabase } from '@/app/lib/supabase';
+// Оршин суугчийн «Сарын санхүүгийн тайлан» — «Санхүү», «Зарцуулалт» хоёр цэс хоёулаа энд ирнэ.
+//
+// - Бүх тоо /api/sokh-report-оос (сервер): айлын тоо зөвхөн баталгаажсан мөрөөр, орлого нь
+//   бодитоор орсон төлбөр (таамаг биш).
+// - Тухайн сарын тайлан тэр сарын СҮҮЛИЙН ӨДӨР (UB)-өөс л харагдана — түүнээс өмнө «хэзээ гарах» л.
+// - Зөвхөн ангиллын нийлбэр. Гүйлгээ тус бүрийн тайлбар (ажилчдын нэр, регистр орсон байдаг) гарахгүй.
 
-interface BudgetItem {
-  id: number;
-  category: string;
-  amount: number;
-  month: number;
-  year: number;
-  description: string;
+import { useEffect, useRef, useState } from 'react';
+import { useParams, useRouter } from 'next/navigation';
+import { useAuth } from '@/app/lib/auth-context';
+import { EXPENSE_CATEGORIES } from '@/app/lib/finance/expense-categories';
+
+const CAT: Record<string, { label: string; icon: string; color: string }> = {
+  ...Object.fromEntries(EXPENSE_CATEGORIES.map((c) => [c.value, { label: c.label, icon: c.icon, color: c.color }])),
+  parking_income: { label: 'Зогсоолын орлого', icon: '🚗', color: '#10B981' },
+};
+const cat = (c: string) => CAT[c] || CAT.other;
+const MONTHS = ['1-р сар', '2-р сар', '3-р сар', '4-р сар', '5-р сар', '6-р сар', '7-р сар', '8-р сар', '9-р сар', '10-р сар', '11-р сар', '12-р сар'];
+const fmt = (n: number) => `${Math.round(n).toLocaleString('mn-MN')}₮`;
+const pubText = (iso: string) => { const [, m, d] = iso.split('-').map(Number); return `${m}-р сарын ${d}`; };
+
+interface Report {
+  published: boolean;
+  publishOn?: string;
+  latest: { year: number; month: number };
+  orgName?: string;
+  months?: number[];
+  households?: number;
+  billed?: number;
+  invoiceCount?: number;
+  paidCount?: number;
+  collected?: number;
+  otherIncome?: number;
+  otherIncomeByCategory?: { category: string; amount: number }[];
+  expense?: number;
+  expenseByCategory?: { category: string; amount: number }[];
+  series?: { month: number; income: number; expense: number }[];
+  cashEnd?: number | null;
 }
 
-const categoryMap: Record<string, { label: string; icon: string; color: string }> = {
-  salary: { label: 'Ажилчдын цалин', icon: '👷', color: '#6366F1' },
-  cleaning: { label: 'Нийтийн цэвэрлэгээ', icon: '🧹', color: '#3B82F6' },
-  electricity: { label: 'Тог цахилгаан', icon: '⚡', color: '#F59E0B' },
-  water: { label: 'Ус', icon: '💧', color: '#06B6D4' },
-  heating: { label: 'Дулаан', icon: '🔥', color: '#F97316' },
-  repair: { label: 'Засварын зардал', icon: '🔧', color: '#EF4444' },
-  elevator: { label: 'Лифт засвар', icon: '🛗', color: '#8B5CF6' },
-  garbage: { label: 'Хог ачуулалт', icon: '🗑️', color: '#22C55E' },
-  supplies: { label: 'Материал, хэрэгсэл', icon: '🧰', color: '#A16207' },
-  bank_fee: { label: 'Банкны шимтгэл', icon: '🏧', color: '#64748B' },
-  sms: { label: 'Мсж / мэдэгдэл', icon: '💬', color: '#0D9488' },
-  software: { label: 'Програм хангамж', icon: '💻', color: '#7C3AED' },
-  security: { label: 'Хаалтны зардал', icon: '🚪', color: '#EC4899' },
-  parking_income: { label: 'Зогсоолын орлого', icon: '🚗', color: '#10B981' },
-  garden: { label: 'Тохижилт', icon: '🌳', color: '#22C55E' },
-  reserve: { label: 'Нөөц сан', icon: '🏦', color: '#6366F1' },
-  insurance: { label: 'Даатгал', icon: '🛡', color: '#EC4899' },
-  other: { label: 'Бусад', icon: '📋', color: '#9CA3AF' },
-};
-
-const MONTHS = ['1-р сар','2-р сар','3-р сар','4-р сар','5-р сар','6-р сар','7-р сар','8-р сар','9-р сар','10-р сар','11-р сар','12-р сар'];
-
-export default function ReportsPage() {
+export default function ResidentFinanceReport() {
   const params = useParams();
   const router = useRouter();
-  const [items, setItems] = useState<BudgetItem[]>([]);
+  const { profile } = useAuth();
+  const [mode, setMode] = useState<'month' | 'year'>('month');
+  const [period, setPeriod] = useState<{ year: number; month: number }>(() => {
+    const now = new Date();
+    return { year: now.getFullYear(), month: now.getMonth() + 1 };
+  });
+  // Анх нээхэд энэ сар нийтлэгдээгүй бол сүүлийн нийтлэгдсэн сар руу нэг удаа шилжинэ
+  const jumped = useRef(false);
+  const [latest, setLatest] = useState<{ year: number; month: number } | null>(null);
+  const [data, setData] = useState<Report | null>(null);
   const [loading, setLoading] = useState(true);
-  const [month, setMonth] = useState(new Date().getMonth() + 1);
-  const [year, setYear] = useState(new Date().getFullYear());
-  const [orgName, setOrgName] = useState('');
-  const [monthlyFee, setMonthlyFee] = useState(0);
-  // Нийлбэрийг сервер бодно (/api/sokh-report): айлын тоо зөвхөн баталгаажсан
-  // мөрөөр, орлого нь ТААМАГ биш — тухайн сард бодитоор орсон төлбөр.
-  // (Өмнө нь «бүх мөр × хураамж» гэж тооцдог байсан тул давхар бүртгэлтэй
-  // СӨХ-д айлын тоо, орлого, үлдэгдэл бодитоос их харагдаж байв.)
-  const [sum, setSum] = useState<{
-    households: number; billed: number; invoiceCount: number; paidCount: number;
-    collected: number; otherIncome: number; expense: number; cashEnd: number | null;
-  } | null>(null);
+  const [error, setError] = useState('');
 
   useEffect(() => {
-    const fetchData = async () => {
+    let off = false;
+    const run = async () => {
       setLoading(true);
-      const [{ data: budgetData }, { data: org }, report] = await Promise.all([
-        supabase
-          .from('budget_items')
-          .select('*')
-          .eq('sokh_id', params.id)
-          .eq('type', 'expense')
-          .eq('month', month)
-          .eq('year', year)
-          .order('amount', { ascending: false }),
-        supabase.from('sokh_organizations').select('name, monthly_fee').eq('id', params.id).single(),
-        fetch(`/api/sokh-report?sokhId=${params.id}&year=${year}&month=${month}`)
-          .then(r => (r.ok ? r.json() : null)).catch(() => null),
-      ]);
-      setItems(budgetData || []);
-      setOrgName(org?.name || '');
-      setMonthlyFee(org?.monthly_fee || 0);
-      setSum(report && typeof report.households === 'number' ? report : null);
-      setLoading(false);
+      setError('');
+      const q = mode === 'year' ? `year=${period.year}` : `year=${period.year}&month=${period.month}`;
+      try {
+        const r = await fetch(`/api/sokh-report?sokhId=${params.id}&${q}`);
+        const j = await r.json();
+        if (off) return;
+        if (!r.ok) { setError(j.error || 'Тайлан ачаалж чадсангүй'); setData(null); setLoading(false); return; }
+        setLatest(j.latest);
+        if (!jumped.current && !j.published && mode === 'month') { jumped.current = true; setPeriod(j.latest); return; }
+        jumped.current = true;
+        setData(j);
+      } catch {
+        if (!off) setError('Сервертэй холбогдож чадсангүй');
+      }
+      if (!off) setLoading(false);
     };
-    fetchData();
-  }, [params.id, month, year]);
+    run();
+    return () => { off = true; };
+  }, [params.id, mode, period]);
 
-  const totalExpense = items.filter(i => !i.category.includes('income')).reduce((s, i) => s + i.amount, 0);
-  const totalIncome = items.filter(i => i.category.includes('income')).reduce((s, i) => s + i.amount, 0);
-  const collected = sum?.collected ?? 0;
-  // type='income' мөр (жишээ нь тоот тодорхойгүй орлого) энэ хуудасны запросоор ирэхгүй тул серверийн дүнг авна
-  const otherIncome = sum ? sum.otherIncome : totalIncome;
-  const net = collected + otherIncome - totalExpense;
-  const getCat = (c: string) => categoryMap[c] || categoryMap.other;
-  const fmt = (n: number) => n.toLocaleString('mn-MN') + '₮';
+  const p = period;
+  const atLatest = !!(p && latest && p.year * 12 + p.month >= latest.year * 12 + latest.month);
+  const step = (d: number) => {
+    if (!p) return;
+    if (mode === 'year') { setPeriod({ year: p.year + d, month: p.month }); return; }
+    const k = p.year * 12 + (p.month - 1) + d;
+    setPeriod({ year: Math.floor(k / 12), month: (k % 12) + 1 });
+  };
+
+  const income = (data?.collected || 0) + (data?.otherIncome || 0);
+  const expense = data?.expense || 0;
+  const net = income - expense;
+  const paidPct = data?.invoiceCount ? Math.round(((data.paidCount || 0) / data.invoiceCount) * 100) : null;
+  const maxBar = Math.max(1, ...(data?.series || []).flatMap((s) => [s.income, s.expense]));
 
   return (
-    <div className="min-h-screen bg-gray-50">
+    <div className="min-h-screen bg-gray-50 pb-8">
       <div className="bg-cyan-700 text-white px-4 py-4">
         <button onClick={() => router.push(`/sokh/${params.id}`)} className="text-white/80 text-sm mb-1">← Буцах</button>
-        <h1 className="text-lg font-bold">📋 Зарцуулалтын тайлан</h1>
-        <p className="text-xs text-white/60 mt-0.5">{orgName} — ил тод санхүү</p>
+        <h1 className="text-lg font-bold">📊 Санхүүгийн тайлан</h1>
+        {data?.orgName && <p className="text-xs text-white/70 mt-0.5">{data.orgName} — ил тод санхүү</p>}
+        <div className="flex gap-1 mt-3 bg-white/15 rounded-lg p-0.5">
+          {(['month', 'year'] as const).map((m) => (
+            <button key={m} onClick={() => setMode(m)}
+              className={`flex-1 py-1.5 rounded-md text-xs font-semibold transition ${mode === m ? 'bg-white text-cyan-700' : 'text-white/80'}`}>
+              {m === 'month' ? 'Сараар' : 'Жилээр'}
+            </button>
+          ))}
+        </div>
       </div>
 
-      <div className="px-4 py-4">
-        {/* Сар сонгох */}
-        <div className="flex gap-2 mb-4">
-          <select value={month} onChange={e => setMonth(+e.target.value)}
-            className="flex-1 border rounded-xl px-3 py-2.5 text-sm bg-white">
-            {MONTHS.map((m, i) => <option key={i} value={i + 1}>{m}</option>)}
-          </select>
-          <select value={year} onChange={e => setYear(+e.target.value)}
-            className="border rounded-xl px-3 py-2.5 text-sm bg-white">
-            {[2024, 2025, 2026].map(y => <option key={y} value={y}>{y}</option>)}
-          </select>
-        </div>
-
-        {/* Ерөнхий мэдээлэл */}
-        <div className="grid grid-cols-2 gap-3 mb-4">
-          <div className="bg-white rounded-xl p-4 shadow-sm">
-            <p className="text-xs text-gray-500">Орсон орлого</p>
-            <p className="text-xl font-bold text-green-600">{fmt(collected + otherIncome)}</p>
-            <p className="text-[10px] text-gray-400 mt-1">
-              {sum ? <>{sum.households} айл · нэхэмжилсэн {fmt(sum.billed)}</> : `сарын хураамж ${fmt(monthlyFee)}`}
-            </p>
-          </div>
-          <div className="bg-white rounded-xl p-4 shadow-sm">
-            <p className="text-xs text-gray-500">Нийт зардал</p>
-            <p className="text-xl font-bold text-red-500">{fmt(totalExpense)}</p>
-            <p className="text-[10px] text-gray-400 mt-1">{items.filter(i => !i.category.includes('income')).length} зүйл</p>
-          </div>
+      <div className="px-4 py-4 space-y-4">
+        {/* Хугацаа сонгох */}
+        <div className="flex items-center justify-between">
+          <button onClick={() => step(-1)} className="w-10 h-10 bg-white rounded-xl border text-sm" aria-label="Өмнөх">←</button>
+          <span className="font-bold">{p ? (mode === 'year' ? `${p.year} он` : `${p.year} · ${MONTHS[p.month - 1]}`) : '…'}</span>
+          <button onClick={() => step(1)} disabled={mode === 'month' ? atLatest : !!(p && latest && p.year >= latest.year)}
+            className="w-10 h-10 bg-white rounded-xl border text-sm disabled:opacity-30" aria-label="Дараах">→</button>
         </div>
 
         {loading ? (
-          <p className="text-gray-400 text-center py-8">Ачаалж байна...</p>
-        ) : items.length === 0 ? (
-          <div className="bg-white rounded-xl p-8 text-center shadow-sm">
-            <p className="text-3xl mb-2">📋</p>
-            <p className="text-gray-500 text-sm">Энэ сарын тайлан оруулагдаагүй</p>
-            <p className="text-xs text-gray-400 mt-1">СӨХ-ийн удирдлага сар бүр оруулна</p>
+          <p className="text-gray-400 text-center py-10">Ачаалж байна...</p>
+        ) : error ? (
+          <p className="text-red-500 text-center py-10 text-sm">{error}</p>
+        ) : !data?.published ? (
+          <div className="bg-white rounded-2xl p-6 text-center shadow-sm">
+            <p className="text-4xl mb-2">📅</p>
+            <p className="font-semibold text-gray-800">
+              {mode === 'month' && p ? `${MONTHS[p.month - 1]}ын тайлан` : 'Тайлан'} хараахан гараагүй байна
+            </p>
+            {data?.publishOn && (
+              <p className="text-sm text-gray-500 mt-1">
+                Сарын тайлан тухайн сарын сүүлийн өдөр гарна — <b>{pubText(data.publishOn)}</b>-нд.
+              </p>
+            )}
+            {latest && (
+              <button onClick={() => { setMode('month'); setPeriod(latest); }}
+                className="mt-4 px-4 py-2 bg-cyan-700 text-white rounded-xl text-sm">
+                {latest.year} · {MONTHS[latest.month - 1]}ын тайлан харах
+              </button>
+            )}
           </div>
         ) : (
           <>
-            {/* Зардлын задаргаа */}
-            <h2 className="text-sm font-bold text-gray-700 mb-2">Зардлын задаргаа</h2>
-            <div className="space-y-2 mb-4">
-              {items.filter(i => !i.category.includes('income')).map(item => {
-                const cat = getCat(item.category);
-                const pct = totalExpense > 0 ? (item.amount / totalExpense * 100) : 0;
-                return (
-                  <div key={item.id} className="bg-white rounded-xl p-3 shadow-sm">
-                    <div className="flex items-center justify-between mb-1.5">
-                      <div className="flex items-center gap-2">
-                        <span className="text-lg">{cat.icon}</span>
-                        <div>
-                          <p className="text-sm font-medium">{cat.label}</p>
-                          {item.description && <p className="text-[10px] text-gray-400">{item.description}</p>}
-                        </div>
-                      </div>
-                      <div className="text-right">
-                        <p className="text-sm font-bold">{fmt(item.amount)}</p>
-                        <p className="text-[10px] text-gray-400">{pct.toFixed(1)}%</p>
-                      </div>
-                    </div>
-                    <div className="w-full bg-gray-100 rounded-full h-1.5">
-                      <div className="h-1.5 rounded-full transition-all" style={{ width: `${pct}%`, backgroundColor: cat.color }} />
-                    </div>
-                  </div>
-                );
-              })}
+            {/* Гол үзүүлэлт */}
+            <div className="grid grid-cols-2 gap-3">
+              <div className="bg-white rounded-xl p-4 shadow-sm">
+                <p className="text-xs text-gray-500">Орсон орлого</p>
+                <p className="text-xl font-bold text-green-600">{fmt(income)}</p>
+                <p className="text-[10px] text-gray-400 mt-1">хураамж {fmt(data.collected || 0)}{data.otherIncome ? ` · бусад ${fmt(data.otherIncome)}` : ''}</p>
+              </div>
+              <div className="bg-white rounded-xl p-4 shadow-sm">
+                <p className="text-xs text-gray-500">Зарцуулсан</p>
+                <p className="text-xl font-bold text-red-500">{fmt(expense)}</p>
+                <p className="text-[10px] text-gray-400 mt-1">{data.expenseByCategory?.length || 0} ангилал</p>
+              </div>
             </div>
 
-            {/* Орлого (зогсоол гэх мэт) */}
-            {items.filter(i => i.category.includes('income')).length > 0 && (
-              <>
-                <h2 className="text-sm font-bold text-gray-700 mb-2">Нэмэлт орлого</h2>
-                <div className="space-y-2 mb-4">
-                  {items.filter(i => i.category.includes('income')).map(item => {
-                    const cat = getCat(item.category);
+            <div className="bg-gray-800 text-white rounded-xl p-4">
+              <div className="flex justify-between items-center">
+                <p className="text-sm text-gray-300">{mode === 'year' ? 'Жилийн' : 'Сарын'} зөрүү</p>
+                <p className={`text-lg font-bold ${net >= 0 ? 'text-green-400' : 'text-red-400'}`}>{net >= 0 ? '+' : ''}{fmt(net)}</p>
+              </div>
+              {data.cashEnd != null && (
+                <div className="flex justify-between items-center mt-2 pt-2 border-t border-gray-700">
+                  <p className="text-sm text-gray-300">Дансны үлдэгдэл ({mode === 'year' ? 'сүүлийн тайлант сарын' : 'сарын'} эцэст)</p>
+                  <p className="text-sm font-bold">{fmt(data.cashEnd)}</p>
+                </div>
+              )}
+            </div>
+
+            {/* Цуглуулалт */}
+            {paidPct !== null && (
+              <div className="bg-white rounded-xl p-4 shadow-sm">
+                <div className="flex justify-between text-sm mb-1.5">
+                  <span className="text-gray-600">Хураамжаа бүрэн төлсөн айл</span>
+                  <span className="font-bold">{data.paidCount}/{data.invoiceCount} · {paidPct}%</span>
+                </div>
+                <div className="w-full bg-gray-100 rounded-full h-2.5">
+                  <div className="h-2.5 rounded-full bg-green-500" style={{ width: `${paidPct}%` }} />
+                </div>
+                <p className="text-[11px] text-gray-400 mt-1.5">
+                  Нэхэмжилсэн {fmt(data.billed || 0)} · {data.households} айл
+                  {profile?.monthly_fee != null && ` · Таны сарын хураамж ${fmt(Number(profile.monthly_fee))}`}
+                </p>
+              </div>
+            )}
+
+            {/* Жилийн горим: сар бүрийн орлого/зарлага */}
+            {mode === 'year' && (data.series?.length || 0) > 1 && (
+              <div className="bg-white rounded-xl p-4 shadow-sm">
+                <h2 className="text-sm font-semibold text-gray-700 mb-3">Сар бүрээр</h2>
+                <div className="space-y-2">
+                  {data.series!.map((s) => (
+                    <div key={s.month} className="grid grid-cols-[3.5rem_1fr] gap-2 items-center">
+                      <span className="text-xs text-gray-500">{MONTHS[s.month - 1]}</span>
+                      <div className="space-y-0.5">
+                        <div className="h-2 rounded-full bg-green-500" style={{ width: `${(s.income / maxBar) * 100}%` }} title={fmt(s.income)} />
+                        <div className="h-2 rounded-full bg-red-400" style={{ width: `${(s.expense / maxBar) * 100}%` }} title={fmt(s.expense)} />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <p className="text-[11px] text-gray-400 mt-2"><span className="text-green-600">■</span> орлого · <span className="text-red-500">■</span> зарлага</p>
+              </div>
+            )}
+
+            {/* Зардлын задаргаа */}
+            <div className="bg-white rounded-xl p-4 shadow-sm">
+              <div className="flex justify-between items-center mb-3">
+                <h2 className="text-sm font-semibold text-gray-700">Юунд зарцуулсан бэ</h2>
+                <span className="font-bold text-red-500 text-sm">{fmt(expense)}</span>
+              </div>
+              {!data.expenseByCategory?.length ? (
+                <p className="text-gray-400 text-center text-sm py-4">Энэ хугацаанд зардал бүртгэгдээгүй</p>
+              ) : (
+                <div className="space-y-3">
+                  {data.expenseByCategory.map((r) => {
+                    const c = cat(r.category);
+                    const pct = expense > 0 ? (r.amount / expense) * 100 : 0;
                     return (
-                      <div key={item.id} className="bg-green-50 border border-green-200 rounded-xl p-3">
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-2">
-                            <span className="text-lg">{cat.icon}</span>
-                            <div>
-                              <p className="text-sm font-medium text-green-800">{cat.label}</p>
-                              {item.description && <p className="text-[10px] text-green-600">{item.description}</p>}
-                            </div>
-                          </div>
-                          <p className="text-sm font-bold text-green-700">+{fmt(item.amount)}</p>
+                      <div key={r.category}>
+                        <div className="flex justify-between text-sm mb-1">
+                          <span>{c.icon} {c.label}</span>
+                          <span className="font-medium">{fmt(r.amount)} <span className="text-gray-400 text-xs">{pct.toFixed(0)}%</span></span>
+                        </div>
+                        <div className="w-full bg-gray-100 rounded-full h-2">
+                          <div className="h-2 rounded-full" style={{ width: `${pct}%`, backgroundColor: c.color }} />
                         </div>
                       </div>
                     );
                   })}
                 </div>
-              </>
-            )}
-
-            {/* Дүгнэлт */}
-            <div className="bg-gray-800 text-white rounded-xl p-4 shadow-sm">
-              <div className="flex justify-between items-center mb-2">
-                <p className="text-sm text-gray-300">Энэ сард орсон орлого</p>
-                <p className="text-sm font-bold text-green-400">{fmt(collected + otherIncome)}</p>
-              </div>
-              <div className="flex justify-between items-center mb-2">
-                <p className="text-sm text-gray-300">Зардал</p>
-                <p className="text-sm font-bold text-red-400">-{fmt(totalExpense)}</p>
-              </div>
-              <div className="border-t border-gray-700 pt-2 mt-2">
-                <div className="flex justify-between items-center">
-                  <p className="text-sm font-medium">Сарын зөрүү</p>
-                  <p className={`text-lg font-bold ${net >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                    {net >= 0 ? '+' : ''}{fmt(net)}
-                  </p>
-                </div>
-                {sum?.cashEnd != null && (
-                  <div className="flex justify-between items-center mt-2">
-                    <p className="text-sm text-gray-300">Дансны үлдэгдэл (сарын эцэст)</p>
-                    <p className="text-sm font-bold">{fmt(Math.round(sum.cashEnd))}</p>
-                  </div>
-                )}
-              </div>
+              )}
             </div>
 
-            <p className="text-center text-[10px] text-gray-400 mt-4">
-              Орлого нь тухайн сард СӨХ-ийн дансанд бодитоор орсон төлбөр.
-              {sum && sum.invoiceCount > 0 && <> {sum.invoiceCount} нэхэмжлэхээс {sum.paidCount} нь бүрэн төлөгдсөн.</>}
+            {/* Хураамжаас бусад орлого */}
+            {(data.otherIncomeByCategory?.length || 0) > 0 && (
+              <div className="bg-green-50 border border-green-200 rounded-xl p-4">
+                <h2 className="text-sm font-semibold text-green-800 mb-2">Хураамжаас бусад орлого</h2>
+                {data.otherIncomeByCategory!.map((r) => (
+                  <div key={r.category} className="flex justify-between text-sm py-0.5">
+                    <span className="text-green-800">{cat(r.category).icon} {cat(r.category).label}</span>
+                    <span className="font-semibold text-green-700">+{fmt(r.amount)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <p className="text-[11px] text-gray-400 text-center px-4">
+              Сарын тайлан тухайн сарын сүүлийн өдөр гарна. Дэлгэрэнгүй баримтыг СӨХ-ийн удирдлага,
+              Хяналтын зөвлөлөөс асууна уу.
             </p>
           </>
         )}
