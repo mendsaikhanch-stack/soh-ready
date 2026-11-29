@@ -12,6 +12,9 @@ interface ProposalFull {
   status: string;
   kind: string;
   org_name: string | null;
+  org_address?: string | null;
+  /** Хурлыг зохион байгуулсан СӨХ-ийн дарга (admin_users.display_name) */
+  organizer?: string | null;
   pass_threshold_percentage: number;
   auto_approve_on_timeout: boolean;
   created_at: string;
@@ -73,6 +76,9 @@ export default function ResultPage() {
   const [rows, setRows] = useState<Row[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  // Протоколын гарын үсэг — хурал даргалагч нь анхдагчаар СӨХ-ийн дарга
+  const [chairName, setChairName] = useState('');
+  const [secretaryName, setSecretaryName] = useState('');
 
   const load = useCallback(async () => {
     const k = new URLSearchParams(window.location.search).get('k') || '';
@@ -81,6 +87,7 @@ export default function ResultPage() {
       const data = await res.json();
       if (res.ok) {
         setProposal(data.proposal);
+        setChairName((c) => c || data.proposal?.organizer || '');
         setTally(data.tally);
         setRows(data.rows);
       } else {
@@ -97,77 +104,146 @@ export default function ResultPage() {
     run();
   }, [load]);
 
+  // Албан бичгийн загвар: A4, Times New Roman 12pt, 1.5 мөр завсар, зүүн 30 / баруун 15 / дээд-доод 20 мм.
+  // Хүснэгт, гарын үсгийг flex-ээр биш хүснэгтээр байрлуулсан — хэвлэхэд нэг тийш шахагддаггүй.
   const printProtocol = () => {
     if (!proposal || !tally) return;
     const win = window.open('', '_blank');
     if (!win) return;
     const pct = (n: number) => Math.round((n / (tally.total || 1)) * 100);
     const narrative = buildNarrative(proposal, tally);
-    win.document.write(`
-      <html><head><title>Хурлын протокол — ${proposal.title}</title>
-      <style>
-        body { font-family: sans-serif; padding: 32px; color: #111; }
-        h1 { font-size: 20px; margin-bottom: 4px; }
-        .muted { color: #666; font-size: 12px; }
-        .badge { display:inline-block; padding:4px 10px; border-radius:6px; background:#f3f4f6; font-size:12px; font-weight:600; margin-top:8px; }
-        .box { border:1px solid #e5e7eb; border-radius:8px; padding:12px 16px; margin:16px 0; }
-        table { width:100%; border-collapse:collapse; margin-top:12px; }
-        th, td { border:1px solid #ddd; padding:8px; font-size:12px; text-align:left; }
-        th { background:#f5f5f5; }
-        .stats { display:flex; gap:12px; margin:16px 0; }
-        .stat { flex:1; border:1px solid #e5e7eb; border-radius:8px; padding:10px; text-align:center; }
-        .stat b { font-size:20px; display:block; }
-        .sign { margin-top:48px; display:flex; justify-content:space-between; }
-        @media print { body { padding: 0; } }
-      </style></head><body>
-      <h1>ЦАХИМ ТУЗ-ИЙН ХУРЛЫН ПРОТОКОЛ</h1>
-      <div class="muted">${proposal.org_name || 'Хотол'} · ${new Date(proposal.created_at).toLocaleDateString('mn-MN')}</div>
-      <div class="badge">Шийдвэр: ${STATUS_LABEL[proposal.status] || proposal.status}</div>
+    const day = (iso: string | null) => {
+      if (!iso) return '____ оны __ сарын __';
+      const d = new Date(iso);
+      return `${d.getFullYear()} оны ${d.getMonth() + 1} дүгээр сарын ${d.getDate()}`;
+    };
+    const dt = (iso: string | null) => (iso ? new Date(iso).toLocaleString('mn-MN', { dateStyle: 'short', timeStyle: 'short' }) : '');
+    const endAt = proposal.finalized_at || proposal.expires_at;
+    const notVoted = Math.max(0, tally.total - tally.voted);
+    const org = escapeHtml(proposal.org_name || 'Сууц өмчлөгчдийн холбоо');
+    const chair = escapeHtml(chairName.trim());
+    const sec = escapeHtml(secretaryName.trim());
+    const threshold = proposal.pass_threshold_percentage === 50
+      ? 'энгийн олонхи (50%-иас дээш)'
+      : `${proposal.pass_threshold_percentage}%`;
+    const decision = proposal.status === 'passed'
+      ? 'Хэлэлцсэн асуудлыг БАТАЛСУГАЙ.'
+      : proposal.status === 'rejected'
+        ? 'Хэлэлцсэн асуудал шаардлагатай саналын тоонд хүрээгүй тул БАТЛАГДААГҮЙ болохыг тэмдэглэсүгэй.'
+        : 'Санал хураалт үргэлжилж байгаа тул шийдвэр эцэслэгдээгүй.';
 
-      <div class="box">
-        <strong>Асуудал:</strong> ${escapeHtml(proposal.title)}<br/>
-        ${proposal.description ? `<span class="muted">${escapeHtml(proposal.description)}</span><br/>` : ''}
-        ${proposal.budget_amount != null ? `<strong>Төсөв:</strong> ${Number(proposal.budget_amount).toLocaleString()}₮<br/>` : ''}
-        <span class="muted">Батлах босго: ${proposal.pass_threshold_percentage === 50 ? 'энгийн олонхи (>50%)' : `${proposal.pass_threshold_percentage}%`} — ${tally.total} гишүүнээс дор хаяж ${requiredApprovals(tally.total, proposal.pass_threshold_percentage)} зөвшөөрөл${proposal.auto_approve_on_timeout ? ' · Хугацаа хэтэрвэл хариу өгөөгүйг зөвшөөрсөнд тооцно' : ''}</span>
-      </div>
+    win.document.write(`<!doctype html>
+<html lang="mn"><head><meta charset="utf-8" />
+<title>Протокол №${proposal.id} — ${escapeHtml(proposal.title)}</title>
+<style>
+  @page { size: A4; margin: 20mm 15mm 20mm 30mm; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: "Times New Roman", Times, serif;
+    font-size: 12pt; line-height: 1.5; color: #000;
+    max-width: 165mm; margin: 0 auto; padding: 12mm 0;
+  }
+  @media print { body { padding: 0; max-width: none; } }
+  .org { text-align: center; font-weight: bold; text-transform: uppercase; font-size: 13pt; letter-spacing: .3pt; }
+  .addr { text-align: center; font-size: 10pt; }
+  .rule { border: 0; border-top: 1.5pt solid #000; margin: 6pt 0 14pt; }
+  h1 { text-align: center; font-size: 13pt; font-weight: bold; text-transform: uppercase; margin: 0 0 10pt; line-height: 1.35; }
+  table.meta { width: 100%; border-collapse: collapse; margin-bottom: 14pt; }
+  table.meta td { padding: 0; font-size: 12pt; }
+  h2 { font-size: 12pt; font-weight: bold; margin: 14pt 0 4pt; }
+  p { margin: 0 0 6pt; text-align: justify; text-indent: 12.5mm; }
+  p.ni { text-indent: 0; }
+  dl { margin: 0 0 6pt; display: grid; grid-template-columns: 60mm 1fr; row-gap: 2pt; }
+  dt { font-weight: normal; }
+  dd { margin: 0; }
+  table.grid { width: 100%; border-collapse: collapse; margin: 4pt 0 8pt; page-break-inside: auto; }
+  table.grid th, table.grid td { border: .75pt solid #000; padding: 3pt 5pt; font-size: 11pt; line-height: 1.3; vertical-align: top; }
+  table.grid th { font-weight: bold; text-align: center; }
+  table.grid tr { page-break-inside: avoid; }
+  .c { text-align: center; } .r { text-align: right; }
+  .decision { margin: 6pt 0 0; padding-left: 12.5mm; font-weight: bold; }
+  table.sign { width: 100%; border-collapse: collapse; margin-top: 28pt; page-break-inside: avoid; }
+  table.sign td { padding: 10pt 0 0; font-size: 12pt; vertical-align: bottom; }
+  table.sign td.role { width: 45%; }
+  table.sign td.line { width: 25%; border-bottom: .75pt solid #000; }
+  table.sign td.name { width: 30%; padding-left: 6pt; }
+  .foot { margin-top: 22pt; font-size: 9pt; color: #444; border-top: .5pt solid #999; padding-top: 4pt; text-align: left; text-indent: 0; }
+</style></head><body>
 
-      <div class="stats">
-        <div class="stat"><b>${tally.approve}</b>Зөвшөөрсөн (${pct(tally.approve)}%)</div>
-        <div class="stat"><b>${tally.disapprove}</b>Татгалзсан (${pct(tally.disapprove)}%)</div>
-        <div class="stat"><b>${tally.abstain}</b>Түдгэлзсэн (${pct(tally.abstain)}%)</div>
-        <div class="stat"><b>${tally.voted}/${tally.total}</b>Оролцоо</div>
-      </div>
+  <div class="org">${org}</div>
+  ${proposal.org_address ? `<div class="addr">${escapeHtml(proposal.org_address)}</div>` : ''}
+  <hr class="rule" />
 
-      <div class="box" style="background:#f9fafb">
-        <strong>Дүгнэлт:</strong> ${escapeHtml(narrative)}
-      </div>
+  <h1>Төлөөлөн удирдах зөвлөлийн<br/>цахим хурлын протокол</h1>
 
-      <table>
-        <thead><tr><th>№</th><th>Гишүүн</th><th>Утас</th><th>Санал</th><th>Сэтгэгдэл</th><th>Огноо</th></tr></thead>
-        <tbody>
-          ${rows
-            .map(
-              (r, i) => `<tr>
-            <td>${i + 1}</td>
-            <td>${escapeHtml(r.full_name || '-')}${r.council === 'audit' ? ' <small>(Хяналтын зөвлөл)</small>' : ''}</td>
-            <td>${r.phone}</td>
-            <td>${r.voted ? (VOTE_LABEL[r.vote_value || ''] || r.vote_value) + (r.is_auto ? ' (авто)' : '') : '— (өгөөгүй)'}</td>
-            <td>${escapeHtml(r.comment || '')}</td>
-            <td>${r.voted_at ? new Date(r.voted_at).toLocaleString('mn-MN') : ''}</td>
-          </tr>`,
-            )
-            .join('')}
-        </tbody>
-      </table>
+  <table class="meta"><tr>
+    <td>${day(endAt)}</td>
+    <td class="c">Дугаар ${proposal.id}</td>
+    <td class="r">Цахим хэлбэрээр</td>
+  </tr></table>
 
-      <div class="sign">
-        <div>Хурал даргалагч: _______________</div>
-        <div>Нарийн бичиг: _______________</div>
-      </div>
-      </body></html>
-    `);
+  <h2>1. Хурлын ерөнхий мэдээлэл</h2>
+  <dl>
+    <dt>Хурлын хэлбэр:</dt><dd>Цахим санал хураалт (Хотол систем)</dd>
+    <dt>Санал хураалт эхэлсэн:</dt><dd>${dt(proposal.created_at)}</dd>
+    <dt>Санал хураалт дууссан:</dt><dd>${proposal.status === 'active' ? `үргэлжилж байна (дуусах: ${dt(proposal.expires_at)})` : dt(endAt)}</dd>
+    <dt>Хурлыг зохион байгуулсан:</dt><dd>${org}-ийн дарга${chair ? ` ${chair}` : ''}</dd>
+    <dt>Хурал даргалагч:</dt><dd>${chair || '______________________'}</dd>
+    <dt>Нарийн бичгийн дарга:</dt><dd>${sec || '______________________'}</dd>
+    <dt>Санал өгөх эрхтэй гишүүн:</dt><dd>${tally.total}</dd>
+    <dt>Санал өгсөн гишүүн:</dt><dd>${tally.voted} (${pct(tally.voted)}%)</dd>
+  </dl>
+
+  <h2>2. Хэлэлцсэн асуудал</h2>
+  <p><b>${escapeHtml(proposal.title)}</b></p>
+  ${proposal.description ? escapeHtml(proposal.description).split(/\n+/).filter(Boolean).map((l) => `<p>${l}</p>`).join('') : ''}
+  ${proposal.budget_amount != null ? `<p>Төсөвт өртөг: ${Number(proposal.budget_amount).toLocaleString('mn-MN')} төгрөг.</p>` : ''}
+
+  <h2>3. Шийдвэр гаргах журам</h2>
+  <p>Шийдвэр батлагдах босго: ${threshold} буюу ${tally.total} гишүүнээс дор хаяж ${requiredApprovals(tally.total, proposal.pass_threshold_percentage)} гишүүн зөвшөөрөх.${proposal.auto_approve_on_timeout ? ' Хугацаандаа санал өгөөгүй гишүүнийг дүрмийн дагуу «Зөвшөөрсөн»-д тооцно.' : ''}</p>
+
+  <h2>4. Санал хураалтын дүн</h2>
+  <table class="grid">
+    <thead><tr><th style="width:50%">Санал</th><th style="width:25%">Гишүүний тоо</th><th style="width:25%">Хувь</th></tr></thead>
+    <tbody>
+      <tr><td>Зөвшөөрсөн${tally.auto ? ` (үүнээс автоматаар тооцсон ${tally.auto})` : ''}</td><td class="c">${tally.approve}</td><td class="c">${pct(tally.approve)}%</td></tr>
+      <tr><td>Татгалзсан</td><td class="c">${tally.disapprove}</td><td class="c">${pct(tally.disapprove)}%</td></tr>
+      <tr><td>Түдгэлзсэн</td><td class="c">${tally.abstain}</td><td class="c">${pct(tally.abstain)}%</td></tr>
+      <tr><td>Санал өгөөгүй</td><td class="c">${notVoted}</td><td class="c">${pct(notVoted)}%</td></tr>
+      <tr><td><b>Нийт</b></td><td class="c"><b>${tally.total}</b></td><td class="c"><b>100%</b></td></tr>
+    </tbody>
+  </table>
+
+  <h2>5. Гишүүдийн санал</h2>
+  <table class="grid">
+    <thead><tr><th style="width:7%">№</th><th style="width:30%">Овог, нэр</th><th style="width:16%">Санал</th><th style="width:19%">Огноо</th><th>Тайлбар</th></tr></thead>
+    <tbody>
+      ${rows.map((r, i) => `<tr>
+        <td class="c">${i + 1}</td>
+        <td>${escapeHtml(r.full_name || '-')}${r.council === 'audit' ? '<br/><small>(Хяналтын зөвлөл)</small>' : ''}</td>
+        <td class="c">${r.voted ? (VOTE_LABEL[r.vote_value || ''] || r.vote_value) + (r.is_auto ? '<br/><small>(автомат)</small>' : '') : 'Өгөөгүй'}</td>
+        <td class="c">${dt(r.voted_at)}</td>
+        <td>${escapeHtml(r.comment || '')}</td>
+      </tr>`).join('')}
+    </tbody>
+  </table>
+
+  <h2>6. Шийдвэр</h2>
+  <p>${escapeHtml(narrative)}</p>
+  <p class="ni"><b>ТОГТООХ нь:</b></p>
+  <p class="decision">1. ${decision}</p>
+
+  <table class="sign">
+    <tr><td class="role">Хурал даргалагч</td><td class="line"></td><td class="name">/${chair || '&nbsp;'.repeat(24)}/</td></tr>
+    <tr><td class="role">Нарийн бичгийн дарга</td><td class="line"></td><td class="name">/${sec || '&nbsp;'.repeat(24)}/</td></tr>
+  </table>
+
+  <p class="foot">Энэхүү протоколыг Хотол системд бүртгэгдсэн цахим санал хураалтын (дугаар ${proposal.id}) мэдээллээр ${new Date().toLocaleString('mn-MN', { dateStyle: 'short', timeStyle: 'short' })}-нд үүсгэв.</p>
+</body></html>`);
     win.document.close();
-    win.print();
+    win.focus();
+    setTimeout(() => win.print(), 300);
   };
 
   if (loading) return <div className="min-h-screen flex items-center justify-center bg-gray-50 text-gray-400">Ачаалж байна...</div>;
@@ -202,8 +278,28 @@ export default function ResultPage() {
           </button>
         </div>
 
+        <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 mb-4">
+          <p className="text-sm font-semibold text-gray-800 mb-1">Протоколын гарын үсэг</p>
+          <p className="text-xs text-gray-400 mb-3">
+            Хурлыг зохион байгуулсан СӨХ-ийн дарга нь хурал даргалагчаар гарна. Өөр хүн бол засна уу.
+          </p>
+          <div className="grid sm:grid-cols-2 gap-3">
+            <label className="text-xs text-gray-500">
+              Хурал даргалагч (СӨХ-ийн дарга)
+              <input value={chairName} onChange={(e) => setChairName(e.target.value)} placeholder="Овог, нэр"
+                className="mt-1 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm text-gray-800" />
+            </label>
+            <label className="text-xs text-gray-500">
+              Нарийн бичгийн дарга
+              <input value={secretaryName} onChange={(e) => setSecretaryName(e.target.value)} placeholder="Овог, нэр (заавал биш)"
+                className="mt-1 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm text-gray-800" />
+            </label>
+          </div>
+        </div>
+
         <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-6">
           {proposal.org_name && <p className="text-xs text-gray-400 mb-1">{proposal.org_name}</p>}
+          {chairName.trim() && <p className="text-xs text-gray-400 mb-1">Зохион байгуулагч: СӨХ-ийн дарга {chairName.trim()}</p>}
           <div className="flex items-start justify-between gap-3">
             <h1 className="text-lg font-bold text-gray-900">{proposal.title}</h1>
             <StatusBadge status={proposal.status} />

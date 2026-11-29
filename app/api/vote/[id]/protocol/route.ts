@@ -67,6 +67,25 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
 
   const tally = await computeTally(proposalId, rows.length);
 
+  // Протоколын толгой ба гарын үсэг: СӨХ-ийн нэр, хаяг, хурлыг зохион байгуулсан дарга
+  let orgName: string | null = p.org_name || null;
+  let orgAddress: string | null = null;
+  if (p.sokh_id) {
+    const { data: org } = await supabaseAdmin
+      .from('sokh_organizations').select('name, address').eq('id', p.sokh_id).maybeSingle();
+    orgName = (org?.name as string | null) || orgName;
+    orgAddress = (org?.address as string | null) || null;
+  }
+  let organizer: string | null = (p.created_by_name as string | null) || null;
+  const adminId = /^admin:(\d+)$/.exec(String(p.created_by || ''))?.[1];
+  if (!organizer && adminId) {
+    const { data: adm } = await supabaseAdmin
+      .from('admin_users').select('display_name').eq('id', Number(adminId)).maybeSingle();
+    const dn = String(adm?.display_name || '').trim();
+    // «Админ», «admin» гэх мэт ерөнхий нэрийг хүний нэр гэж гаргахгүй
+    if (dn && !/^(админ|admin|сөх|soh)$/i.test(dn)) organizer = dn;
+  }
+
   return NextResponse.json({
     proposal: {
       id: p.id,
@@ -75,7 +94,9 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       budget_amount: p.budget_amount,
       status,
       kind: p.kind,
-      org_name: p.org_name,
+      org_name: orgName,
+      org_address: orgAddress,
+      organizer,
       pass_threshold_percentage: p.pass_threshold_percentage,
       auto_approve_on_timeout: p.auto_approve_on_timeout,
       created_at: p.created_at,
