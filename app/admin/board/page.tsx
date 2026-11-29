@@ -30,6 +30,8 @@ interface Member {
 }
 // Апп дахь «🏛 Зөвлөл» хэсгийн төлөв
 type AppState = 'active' | 'waiting' | 'mismatch' | 'none';
+/** Гараар нэмсэн гишүүний утастай оршин суугч — «холбох» санал */
+interface LinkHint { id: number; name: string; apartment: string; building: string | null }
 interface InviteRow {
   phone_number: string;
   full_name: string | null;
@@ -66,6 +68,8 @@ export default function AdminBoardPage() {
   const [mPosition, setMPosition] = useState('');
   const [mBusy, setMBusy] = useState(false);
   const [mError, setMError] = useState('');
+  const [mInfo, setMInfo] = useState('');
+  const [hints, setHints] = useState<Record<number, LinkHint[]>>({});
 
   // Шинэ санал
   const [title, setTitle] = useState('');
@@ -114,6 +118,21 @@ export default function AdminBoardPage() {
         : r.auth_user_id ? 'active' : 'waiting';
     }
     setAppState(st);
+
+    // Холбоогүй гишүүний утастай оршин суугч бүртгүүлсэн бол «холбох» санал гаргана
+    const loose = list.filter((m) => !m.resident_id);
+    const hs: Record<number, LinkHint[]> = {};
+    if (loose.length > 0) {
+      const { data: rs } = await adminFrom('residents')
+        .select('id, name, apartment, building, phone, pending_claim')
+        .in('phone', [...new Set(loose.map((m) => m.phone_number))]);
+      const rows = (rs as (LinkHint & { phone: string; pending_claim: boolean | null })[]) || [];
+      for (const m of loose) {
+        const hit = rows.filter((r) => (r.phone || '').replace(/\D/g, '').slice(-8) === m.phone_number && !r.pending_claim);
+        if (hit.length) hs[m.id] = hit;
+      }
+    }
+    setHints(hs);
   }, []);
 
   useEffect(() => {
@@ -121,23 +140,46 @@ export default function AdminBoardPage() {
     run();
   }, [load, loadMembers]);
 
+  // Нэр, утсаар нэмнэ. Тэр утастай оршин суугч СӨХ-д байвал сервер шууд холбож,
+  // апп дээр нь «🏛 Зөвлөл» хэсгийг нээнэ.
   const addMember = async () => {
-    setMError('');
+    setMError(''); setMInfo('');
     if (!mName.trim()) return setMError('Нэр оруулна уу');
     if (mPhone.length !== 8) return setMError('Утас 8 оронтой байна');
     if (members.some((m) => m.council === mCouncil && m.phone_number === mPhone)) {
       return setMError('Энэ дугаар аль хэдийн бүртгэлтэй');
     }
     setMBusy(true);
-    const { error: err } = await adminFrom('board_members').insert({
-      council: mCouncil,
-      full_name: mName.trim(),
-      phone_number: mPhone,
-      position: mPosition.trim() || null,
+    try {
+      const res = await fetch('/api/admin/council', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'add', council: mCouncil, name: mName.trim(), phone: mPhone, position: mPosition.trim() || null }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return setMError(data.error || 'Хадгалж чадсангүй');
+      setMInfo(data.linked
+        ? `✅ ${data.linked.name} (${[data.linked.building, data.linked.apartment].filter(Boolean).join(' ')} тоот)-тай холбогдлоо — апп дээр нь «🏛 Зөвлөл» хэсэг нээгдэнэ.`
+        : data.ambiguous
+          ? `Нэмэгдлээ. Энэ утастай ${data.ambiguous} оршин суугч байгаа тул доорх жагсаалтаас аль нь болохыг «холбох» дарж сонгоно уу.`
+          : 'Нэмэгдлээ. Энэ утастай оршин суугч апп-д хараахан бүртгүүлээгүй — бүртгүүлмэгц энд «холбох» товч гарна. Тэр болтол линкээр санал өгнө.');
+      setMName(''); setMPhone(''); setMPosition('');
+      loadMembers();
+    } finally {
+      setMBusy(false);
+    }
+  };
+
+  const linkMember = async (m: Member, r: LinkHint) => {
+    setMError(''); setMInfo('');
+    const res = await fetch('/api/admin/council', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'link', member_id: m.id, resident_id: r.id }),
     });
-    setMBusy(false);
-    if (err) return setMError(err);
-    setMName(''); setMPhone(''); setMPosition('');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) setMError(data.error || 'Холбож чадсангүй');
+    else setMInfo(`✅ ${m.full_name} → ${[r.building, r.apartment].filter(Boolean).join(' ')} тоот. Апп дээр нь «🏛 Зөвлөл» нээгдлээ.`);
     loadMembers();
   };
 
@@ -262,8 +304,9 @@ export default function AdminBoardPage() {
       <div className="bg-white rounded-2xl border p-5 mb-6 max-w-3xl">
         <p className="font-semibold text-gray-900 mb-1">👥 Зөвлөлийн гишүүд</p>
         <p className="text-xs text-gray-400 mb-4">
-          Апп-д «🏛 Зөвлөл» хэсэг (тайлан, санал, санхүү, чат) нээх бол <Link href="/admin/residents" className="text-blue-600 underline">Оршин суугчид</Link> хуудаснаас тухайн хүний «Зөвлөл» баганыг сонгоно.
-          Энд гараар нэмсэн гишүүд зөвхөн линкээр санал өгнө.
+          Нэр, утсаар нь нэмэхэд тэр утастай оршин суугч байвал автоматаар холбогдож, апп дээр нь
+          «🏛 Зөвлөл» хэсэг (тайлан, санал хураалт, санхүү, чат) нээгдэнэ. <Link href="/admin/residents" className="text-blue-600 underline">Оршин суугчид</Link> хуудаснаас
+          «Зөвлөл» баганаар ч тэмдэглэж болно. Апп-д бүртгүүлээгүй гишүүн линкээр санал өгнө.
         </p>
 
         {membersMissing ? (
@@ -273,8 +316,8 @@ export default function AdminBoardPage() {
         ) : (
           <>
             <div className="grid md:grid-cols-2 gap-4 mb-4">
-              <MemberList title="Төлөөлөн удирдах зөвлөл (ТУЗ)" list={boardMembers} state={appState} onRemove={removeMember} />
-              <MemberList title="Хяналтын зөвлөл" list={auditMembers} state={appState} onRemove={removeMember} />
+              <MemberList title="Төлөөлөн удирдах зөвлөл (ТУЗ)" list={boardMembers} state={appState} hints={hints} onLink={linkMember} onRemove={removeMember} />
+              <MemberList title="Хяналтын зөвлөл" list={auditMembers} state={appState} hints={hints} onLink={linkMember} onRemove={removeMember} />
             </div>
 
             <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
@@ -290,6 +333,7 @@ export default function AdminBoardPage() {
               </button>
             </div>
             {mError && <p className="text-sm text-red-600 mt-2">{mError}</p>}
+            {mInfo && <p className="text-sm text-green-700 mt-2">{mInfo}</p>}
           </>
         )}
       </div>
@@ -468,10 +512,13 @@ const APP_STATE: Record<AppState, { label: string; cls: string; title: string }>
   active: { label: '📱 апп идэвхтэй', cls: 'text-green-600', title: 'Апп дээр «🏛 Зөвлөл» хэсэг нээлттэй' },
   waiting: { label: '⏳ бүртгүүлээгүй', cls: 'text-amber-600', title: 'Оршин суугчийн мөр тэмдэглэгдсэн — апп-д бүртгүүлмэгц нээгдэнэ' },
   mismatch: { label: '⚠️ утас зөрсөн', cls: 'text-red-500', title: 'Бүртгэлийн утас өөрчлөгдсөн — Оршин суугчид хуудаснаас баталгаажуулна уу' },
-  none: { label: 'зөвхөн линк', cls: 'text-gray-300', title: 'Оршин суугчтай холбоогүй — линкээр санал өгнө. Апп эрх олгох бол Оршин суугчид хуудаснаас «Зөвлөл» сонгоно' },
+  none: { label: 'зөвхөн линк', cls: 'text-gray-400', title: 'Оршин суугчтай холбоогүй — линкээр санал өгнө. Энэ утастай хүн апп-д бүртгүүлмэгц «холбох» товч гарна' },
 };
 
-function MemberList({ title, list, state, onRemove }: { title: string; list: Member[]; state: Record<number, AppState>; onRemove: (m: Member) => void }) {
+function MemberList({ title, list, state, hints, onLink, onRemove }: {
+  title: string; list: Member[]; state: Record<number, AppState>;
+  hints: Record<number, LinkHint[]>; onLink: (m: Member, r: LinkHint) => void; onRemove: (m: Member) => void;
+}) {
   return (
     <div className="border border-gray-100 rounded-xl p-3">
       <p className="text-sm font-medium text-gray-700 mb-2">{title} <span className="text-gray-400">({list.length})</span></p>
@@ -491,7 +538,16 @@ function MemberList({ title, list, state, onRemove }: { title: string; list: Mem
                   </span>
                 )}
               </span>
-              <button onClick={() => onRemove(m)} className="text-gray-300 hover:text-red-500 px-2" title="Хасах">✕</button>
+              <span className="flex items-center gap-1 shrink-0">
+                {(hints[m.id] || []).map((r) => (
+                  <button key={r.id} onClick={() => onLink(m, r)}
+                    className="text-[11px] px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 hover:bg-blue-100"
+                    title={`${r.name} — энэ утастай бүртгүүлсэн оршин суугч. Дарвал апп дээр нь «🏛 Зөвлөл» нээгдэнэ`}>
+                    🔗 {[r.building, r.apartment].filter(Boolean).join(' ')} холбох
+                  </button>
+                ))}
+                <button onClick={() => onRemove(m)} className="text-gray-300 hover:text-red-500 px-2" title="Хасах">✕</button>
+              </span>
             </li>
           ))}
         </ul>

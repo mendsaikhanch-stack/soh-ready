@@ -37,6 +37,8 @@ interface ParsedRow {
   /** Тоот нь олон блок/байранд давхцсан үед (жнь 2-1 602 ба 5-1 602) — автоматаар оноохгүй, админ сонгоно */
   candidates: Resident[];
   duplicate: boolean;
+  /** Бүртгэгдэхгүй байгаа шалтгаан — даргад ойлгомжтой товч тайлбар */
+  reason: string;
 }
 
 type ColumnKey = 'code' | 'amount' | 'date' | 'memo' | 'payer' | 'ref';
@@ -67,6 +69,39 @@ const num = (v: unknown) => {
   const n = Number(String(v ?? '').replace(/[^\d.-]/g, ''));
   return Number.isFinite(n) ? n : 0;
 };
+
+// Банкны хуулгын огноо: Excel-ийн тоо, «2026.11.27 14:05», «27.11.2026», «2026-11-27T…».
+// `new Date('27.11.2026')` хүчингүй болдог тул огноогүй мөрүүд олон өдрийн хуулгад
+// ижил түлхүүртэй болж давхцдаг байв.
+const parseDate = (v: unknown): string | null => {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'number') {
+    const d = new Date(Date.UTC(1899, 11, 30) + v * 86400000);
+    return isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  const s = String(v).trim();
+  const time = (h?: string, mi?: string, se?: string) => [Number(h || 0), Number(mi || 0), Number(se || 0)] as const;
+  let m = s.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (m) {
+    const d = new Date(+m[1], +m[2] - 1, +m[3], ...time(m[4], m[5], m[6]));
+    return isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  m = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (m) {
+    // Өдөр түрүүлдэг (27.11.2026); хоёр дахь нь 12-оос их бол сар түрүүлсэн (11/27/2026)
+    const [a, b] = [+m[1], +m[2]];
+    const [day, mon] = b > 12 ? [b, a] : [a, b];
+    const d = new Date(+m[3], mon - 1, day, ...time(m[4], m[5], m[6]));
+    return isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? null : d.toISOString();
+};
+
+const HEADER_SCAN_ROWS = 25;
+
+/** ISO → хэрэглэгчийн орон нутгийн «YYYY-MM-DD» (UTC-ээр таслахад өдөр хоцордог) */
+const localDay = (iso: string) => new Date(iso).toLocaleDateString('sv-SE');
 
 // Төрийн банкны и-биллингийн 16 оронт «Хэрэглэгчийн №»-г задална.
 // Бүтэц: угтвар(4) + хороо(2) + байр(4) + корпус(1) + хаалга/тоот(4) + өрх(1)
@@ -110,6 +145,13 @@ export default function AdminEBilling() {
   // Давхцсан тоотын мөрд админы сонгосон айл: rowNo → resident id
   const [picks, setPicks] = useState<Record<number, number>>({});
   const [existingCodes, setExistingCodes] = useState<Set<string>>(new Set());
+  // Мөрийн ард даргын гараар бичсэн байр/тоот (rowNo → текст). Утгагүй QPay гүйлгээ гэх мэт
+  const [fixes, setFixes] = useState<Record<number, string>>({});
+  // Тулгагдсан мөрийг ч засах гэж нээсэн мөрүүд
+  const [editing, setEditing] = useState<Set<number>>(new Set());
+  // Бүртгэх үед сервер татгалзсан мөр → шалтгаан
+  const [rowErrors, setRowErrors] = useState<Record<number, string>>({});
+  const [view, setView] = useState<'all' | 'problem'>('all');
   // Тоотын схемтэй СӨХ (ICTown): гүйлгээний утгыг банкны SMS-тэй ижил дүрмээр уншина
   const [scheme, setScheme] = useState<UnitScheme | null>(null);
   const [applying, setApplying] = useState(false);
@@ -257,15 +299,20 @@ export default function AdminEBilling() {
       const rows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
       if (!rows.length) { setError('Файл хоосон байна'); return; }
 
-      // Толгой мөрийг олох — эхний 10 мөрөөс хамгийн олон багана таньсныг сонгоно
+      // Толгой мөрийг олох — эхний мөрүүдээс хамгийн олон багана таньсныг сонгоно
+      // (зарим хуулгын эхэнд дансны мэдээлэл 10+ мөр байдаг)
       let bestRow = 0, bestScore = -1;
-      for (let i = 0; i < Math.min(10, rows.length); i++) {
+      for (let i = 0; i < Math.min(HEADER_SCAN_ROWS, rows.length); i++) {
         const m = guessMapping(rows[i]);
         const score = Object.values(m).filter(v => v >= 0).length;
         if (score > bestScore) { bestScore = score; bestRow = i; }
       }
       setRawRows(rows);
       setPicks({});
+      setFixes({});
+      setEditing(new Set());
+      setRowErrors({});
+      setView('all');
       setHeaderRow(bestRow);
       setMapping(guessMapping(rows[bestRow]));
     } catch {
@@ -305,120 +352,212 @@ export default function AdminEBilling() {
       return null;
     };
 
+    // Нэг текстээс айл хайна (хэрэглэгчийн код → блок+тоот → тоот). Банкны утга ба даргын засварт хоёуланд нь.
+    type Hit = { resident: Resident | null; candidates: Resident[]; invalid: boolean };
+    const toResidents = (c: { building_number: string; entrance_number: string; apartment_number: string }) => {
+      const hit = byUnit.get(`${c.building_number}-${c.entrance_number}|${c.apartment_number}`);
+      return hit ? [hit] : [];
+    };
+    const matchText = (text: string): Hit => {
+      const t = text.trim();
+      if (!t) return { resident: null, candidates: [], invalid: false };
+      if (byCode.has(t)) return { resident: byCode.get(t)!, candidates: [], invalid: false };
+      // Тоотын схемтэй СӨХ: банкны SMS-тэй ИЖИЛ хаяг танигч. Энгийн «эхний тоо» хайлтыг ХЭРЭГЛЭХГҮЙ —
+      // «202R BAIR … 1306» утгад байрны дугаар (202)-ыг тоот гэж уншиж өөр айлд оруулдаг байсан (2026-11-27).
+      if (scheme) {
+        const r = resolveUnitReference(scheme, t);
+        if (r.status === 'resolved') {
+          const hit = toResidents(r.unit)[0];
+          return { resident: hit || null, candidates: [], invalid: !hit };
+        }
+        if (r.status === 'unconfirmed' || r.status === 'conflict') {
+          return { resident: null, candidates: r.candidates.flatMap(toResidents), invalid: false };
+        }
+        return { resident: null, candidates: [], invalid: r.status === 'invalid' };
+      }
+      const unit = findUnit(t);
+      if (unit) return { resident: unit, candidates: [], invalid: false };
+      let candidates: Resident[] = [];
+      for (const m of t.match(/\d{1,5}/g) || []) {
+        const list = byApt.get(m) || [];
+        const hit = byCode.get(m) || (list.length === 1 ? list[0] : null);
+        if (hit) return { resident: hit, candidates: [], invalid: false };
+        if (list.length > 1 && !candidates.length) candidates = list;
+      }
+      return { resident: null, candidates, invalid: false };
+    };
+
     const out: ParsedRow[] = [];
+    const seenRefs = new Map<string, number>();
     for (let i = headerRow + 1; i < rawRows.length; i++) {
       const row = rawRows[i];
       const amount = num(row[mapping.amount]);
       if (amount <= 0) continue;
+      const rowNo = i + 1;
 
       const code = mapping.code >= 0 ? String(row[mapping.code] ?? '').trim() : '';
       const memo = mapping.memo >= 0 ? String(row[mapping.memo] ?? '').trim() : '';
       const payer = mapping.payer >= 0 ? String(row[mapping.payer] ?? '').trim() : '';
-      const dateRaw = mapping.date >= 0 ? row[mapping.date] : null;
-      let paidAt: string | null = null;
-      if (dateRaw) {
-        // Excel огноог тоогоор хадгалдаг (1899-12-30-аас хойших хоног)
-        const d = typeof dateRaw === 'number'
-          ? new Date(Date.UTC(1899, 11, 30) + dateRaw * 86400000)
-          : new Date(String(dateRaw));
-        if (!isNaN(d.getTime())) paidAt = d.toISOString();
-      }
+      const paidAt = mapping.date >= 0 ? parseDate(row[mapping.date]) : null;
+      const fix = (fixes[rowNo] || '').trim();
 
-      // Тулгах дараалал: хэрэглэгчийн код → тоот → гүйлгээний утган дахь тоо
       let resident: Resident | null = null;
       let matchedBy: ParsedRow['matchedBy'] = null;
       let candidates: Resident[] = [];
-      if (code) {
-        const unit = findUnit(code);
-        const list = byApt.get(code) || [];
-        if (byCode.has(code)) { resident = byCode.get(code)!; matchedBy = 'code'; }
-        else if (unit) { resident = unit; matchedBy = 'apartment'; }
-        else if (list.length === 1) { resident = list[0]; matchedBy = 'apartment'; }
-        else if (list.length > 1) candidates = list;
-      }
-      // Тоотын схемтэй СӨХ: банкны SMS-тэй ИЖИЛ хаяг танигч. Ганц тодорхой айл л бол автоматаар,
-      // эргэлзээтэй бол сонголт руу. Энгийн «эхний тоо» хайлтыг ХЭРЭГЛЭХГҮЙ — «202R BAIR … 1306»
-      // гэх мэт утгад байрны дугаар (202)-ыг тоот гэж уншиж өөр айлд оруулдаг байсан (2026-11-27).
-      if (!resident && scheme) {
-        const toResidents = (c: { building_number: string; entrance_number: string; apartment_number: string }) => {
-          const hit = byUnit.get(`${c.building_number}-${c.entrance_number}|${c.apartment_number}`);
-          return hit ? [hit] : [];
-        };
-        let r = resolveUnitReference(scheme, memo);
-        if (r.status === 'none' && code) r = resolveUnitReference(scheme, code);
-        if (r.status === 'resolved') {
-          const hit = toResidents(r.unit)[0];
-          if (hit) { resident = hit; matchedBy = 'memo'; candidates = []; }
-        } else if (r.status === 'unconfirmed' || r.status === 'conflict') {
-          candidates = r.candidates.flatMap(toResidents);
+      let invalid = false;
+
+      if (fix) {
+        // Даргын засвар банкны утгаас давамгайлна
+        const h = matchText(fix);
+        resident = h.resident;
+        candidates = h.candidates;
+        if (resident) matchedBy = 'manual';
+      } else {
+        // Тулгах дараалал: хэрэглэгчийн код → тоот → гүйлгээний утган дахь тоо
+        if (code) {
+          const list = byApt.get(code) || [];
+          const unit = findUnit(code);
+          if (byCode.has(code)) { resident = byCode.get(code)!; matchedBy = 'code'; }
+          else if (unit) { resident = unit; matchedBy = 'apartment'; }
+          else if (list.length === 1) { resident = list[0]; matchedBy = 'apartment'; }
+          else if (list.length > 1) candidates = list;
         }
-      }
-      // Гүйлгээний утга (шаардлагатай бол илгээгчийн нэр) дотроос блок+тоот, дараа нь тоот хайна
-      if (!resident && !scheme) {
-        const text = `${memo} ${payer}`;
-        const unit = findUnit(text);
-        if (unit) { resident = unit; matchedBy = 'memo'; candidates = []; }
-        else for (const m of text.match(/\d{1,5}/g) || []) {
-          const list = byApt.get(m) || [];
-          const hit = byCode.get(m) || (list.length === 1 ? list[0] : null);
-          if (hit) { resident = hit; matchedBy = 'memo'; candidates = []; break; }
-          if (list.length > 1 && !candidates.length) candidates = list;
+        if (!resident) {
+          let h = matchText(scheme ? memo : `${memo} ${payer}`);
+          if (scheme && !h.resident && !h.candidates.length && code) {
+            const hc = matchText(code);
+            h = hc.resident || hc.candidates.length ? hc : { ...h, invalid: h.invalid || hc.invalid };
+          }
+          if (h.resident) { resident = h.resident; matchedBy = 'memo'; candidates = []; }
+          else {
+            if (h.candidates.length) candidates = h.candidates;
+            invalid = h.invalid;
+          }
         }
       }
       // Давхцсан тоотыг админ гараар сонгосон бол
-      if (!resident && candidates.length && picks[i + 1]) {
-        resident = candidates.find(r => r.id === picks[i + 1]) || null;
+      if (!resident && candidates.length && picks[rowNo]) {
+        resident = candidates.find(r => r.id === picks[rowNo]) || null;
         if (resident) matchedBy = 'manual';
       }
 
       const refCell = mapping.ref >= 0 ? String(row[mapping.ref] ?? '').trim() : '';
-      const externalRef = refCell
+      let externalRef = refCell
         ? `bank:${refCell}`
         : `bank:${(paidAt || '').slice(0, 10)}:${amount}:${code || memo.slice(0, 20) || i}`;
+      // Нэг файлд ижил түлхүүр давтагдвал (ижил өдөр, дүн, утга — «СӨХ төлбөр» 55,000₮)
+      // өмнө нь бүх файл unique алдаагаар унадаг байв. Банкны дугаартай бол жинхэнэ давхар мөр;
+      // дугааргүй бол өөр гүйлгээ тул дарааллын дугаар залгана (дахин оруулахад ижилхэн гарна).
+      const seen = seenRefs.get(externalRef) || 0;
+      seenRefs.set(externalRef, seen + 1);
+      const fileDuplicate = !!refCell && seen > 0;
+      if (!refCell && seen > 0) externalRef = `${externalRef}#${seen + 1}`;
+
+      const duplicate = fileDuplicate || existingRefs.has(externalRef)
+        || txnCodes(`${refCell} ${code} ${memo}`).some(c => existingCodes.has(c));
+
+      // Шалтгаан — даргад ойлгомжтой, товч. Гүйлгээний код (QPAY…, SX…) нь тоот биш.
+      const memoHasDigits = /\d/.test(memo.replace(/\b(?:SX|XB)\d{6,}\b|QPAY\s*\d{9,}/gi, ''));
+      let reason = '';
+      if (fileDuplicate) reason = 'Энэ файлд давхар орсон гүйлгээ (ижил гүйлгээний дугаартай)';
+      else if (duplicate) reason = 'Өмнө бүртгэгдсэн — дахин оруулахгүй';
+      else if (rowErrors[rowNo]) reason = rowErrors[rowNo];
+      else if (!resident) {
+        if (fix) {
+          reason = candidates.length
+            ? `«${fix}» тоот олон байр/блокт байна — айлаа сонгоно уу`
+            : `«${fix}» гэсэн байр/тоот бүртгэлд олдсонгүй`;
+        } else if (candidates.length) {
+          reason = candidates.length > 1
+            ? `${candidates[0].apartment} тоот ${candidates.length} байр/блокт байна — айлаа сонгоно уу`
+            : 'Байр нь тодорхойгүй — шалгаад сонгоно уу';
+        } else if (!memo && !code) {
+          reason = 'Гүйлгээний утга хоосон (QPay, карт эсвэл өөр сувгаар) — байр, тоотыг бичнэ үү';
+        } else if (!code && !memoHasDigits) {
+          reason = 'Утгад байр, тоот алга (QPay эсвэл өөр сувгийн гүйлгээ) — байр, тоотыг бичнэ үү';
+        } else if (invalid) {
+          reason = 'Утган дахь байр/тоот буруу (ийм тоот бүртгэлд алга) — засна уу';
+        } else if (code && !memoHasDigits) {
+          reason = `Хэрэглэгчийн код «${code}» бүртгэлд алга — байр, тоотыг бичнэ үү`;
+        } else {
+          reason = 'Утган дахь байр/тоот танигдсангүй — засна уу';
+        }
+      }
 
       out.push({
-        rowNo: i + 1, code, amount, paidAt, memo, payer, externalRef,
-        resident, matchedBy, candidates,
-        duplicate: existingRefs.has(externalRef) || txnCodes(`${refCell} ${code} ${memo}`).some(c => existingCodes.has(c)),
+        rowNo, code, amount, paidAt, memo, payer, externalRef,
+        resident, matchedBy, candidates, duplicate, reason,
       });
     }
     return out;
   })();
 
   const matched = parsed.filter(p => p.resident && !p.duplicate);
-  const unmatched = parsed.filter(p => !p.resident);
+  const unmatched = parsed.filter(p => !p.resident && !p.duplicate);
   const duplicates = parsed.filter(p => p.duplicate);
   const matchedTotal = matched.reduce((s, p) => s + p.amount, 0);
+  const problemRows = parsed.filter(p => !p.duplicate && (!p.resident || rowErrors[p.rowNo]));
+
+  const setFix = (rowNo: number, text: string) => {
+    setFixes(s => ({ ...s, [rowNo]: text }));
+    setPicks(s => { const n = { ...s }; delete n[rowNo]; return n; });
+    setRowErrors(s => { const n = { ...s }; delete n[rowNo]; return n; });
+  };
+
+  const downloadProblems = () => {
+    const data = problemRows.map(p => ({
+      'Мөр': p.rowNo,
+      'Огноо': p.paidAt ? localDay(p.paidAt) : '',
+      'Дүн': p.amount,
+      'Код': p.code,
+      'Гүйлгээний утга': p.memo,
+      'Илгээгч': p.payer,
+      'Шалтгаан': p.reason,
+    }));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data), 'Бүртгэгдээгүй');
+    XLSX.writeFile(wb, 'бүртгэгдээгүй-гүйлгээ.xlsx');
+  };
 
   const applyImport = async () => {
     if (!matched.length) return;
     if (!confirm(
-      `${matched.length} гүйлгээ, нийт ${matchedTotal.toLocaleString()}₮ бүртгэгдэнэ.\n\n` +
-      `Тухайн айлуудын өр энэ дүнгээр хасагдана. Үргэлжлүүлэх үү?`
+      `${matched.length} гүйлгээ, нийт ${matchedTotal.toLocaleString()}₮ бүртгэгдэнэ.\n` +
+      (unmatched.length ? `${unmatched.length} мөр айл нь тодорхойгүй тул алгасна (засаад дараа нь оруулж болно).\n` : '') +
+      `\nТухайн айлуудын өр энэ дүнгээр хасагдана. Үргэлжлүүлэх үү?`
     )) return;
 
     setApplying(true);
     setError('');
 
-    const { error: payErr } = await adminFrom('payments').insert(
-      matched.map(p => ({
-        resident_id: p.resident!.id,
-        amount: p.amount,
-        description: p.memo || 'Банкны и-биллинг',
-        paid_at: p.paidAt || new Date().toISOString(),
-        external_ref: p.externalRef,
-        source: 'ebilling',
-      }))
-    );
-    if (payErr) {
-      setApplying(false);
-      setError(`Төлбөр бүртгэж чадсангүй: ${payErr}`);
-      return;
+    const toRecord = (p: ParsedRow) => ({
+      resident_id: p.resident!.id,
+      amount: p.amount,
+      description: p.memo || (p.matchedBy === 'manual' ? `Банкны хуулга (гараар: ${fixes[p.rowNo] || 'сонгосон'})` : 'Банкны и-биллинг'),
+      paid_at: p.paidAt || new Date().toISOString(),
+      external_ref: p.externalRef,
+      source: 'ebilling',
+    });
+
+    // Эхлээд бүгдийг нэг дор; алдаа гарвал мөр мөрөөр нь оруулж, болохгүй мөрийг л алгасна —
+    // нэг муу мөрөөс болж бүх хуулга орохгүй байх ёсгүй.
+    const ok: ParsedRow[] = [];
+    const errs: Record<number, string> = {};
+    const { error: batchErr } = await adminFrom('payments').insert(matched.map(toRecord));
+    if (!batchErr) ok.push(...matched);
+    else {
+      for (const p of matched) {
+        const { error } = await adminFrom('payments').insert(toRecord(p));
+        if (!error) { ok.push(p); continue; }
+        errs[p.rowNo] = /duplicate|unique|23505/i.test(error)
+          ? 'Өмнө бүртгэгдсэн (давхардал) — дахин оруулахгүй'
+          : `Бүртгэхэд алдаа гарлаа: ${error.slice(0, 120)}`;
+      }
     }
 
-    // Айл бүрийн өрийг нийлбэрээр нь нэг удаа хасна
+    // Айл бүрийн өрийг нийлбэрээр нь нэг удаа хасна — зөвхөн бүртгэгдсэн мөрөөр
     const byResident = new Map<number, number>();
-    for (const p of matched) {
+    for (const p of ok) {
       byResident.set(p.resident!.id, (byResident.get(p.resident!.id) || 0) + p.amount);
     }
     let debtFailed = 0;
@@ -430,12 +569,17 @@ export default function AdminEBilling() {
       if (error) debtFailed++;
     }
 
+    const okTotal = ok.reduce((s, p) => s + p.amount, 0);
+    const left = unmatched.length + Object.keys(errs).length;
+    setRowErrors(errs);
     setApplying(false);
-    setRawRows([]);
     setResult(
-      `${matched.length} гүйлгээ бүртгэгдэж, ${byResident.size} айлын өр шинэчлэгдлээ (${matchedTotal.toLocaleString()}₮).` +
+      `✅ ${ok.length} гүйлгээ бүртгэгдэж, ${byResident.size} айлын өр шинэчлэгдлээ (${okTotal.toLocaleString()}₮).` +
+      (left ? ` ⚠️ ${left} мөр бүртгэгдсэнгүй — доорх «Асуудалтай» мөрүүдийн шалтгааныг харж, ард нь засаад дахин бүртгэнэ үү.` : '') +
       (debtFailed ? ` ⚠️ ${debtFailed} айлын өр шинэчлэгдсэнгүй — Оршин суугчид хэсгээс шалгана уу.` : '')
     );
+    if (left) setView('problem');
+    else setRawRows([]);
     await load();
   };
 
@@ -562,7 +706,7 @@ export default function AdminEBilling() {
                       onChange={e => { const h = Number(e.target.value); setHeaderRow(h); setMapping(guessMapping(rawRows[h] || [])); }}
                       className="w-full border rounded-lg px-3 py-2 text-sm"
                     >
-                      {rawRows.slice(0, 10).map((r, i) => (
+                      {rawRows.slice(0, HEADER_SCAN_ROWS).map((r, i) => (
                         <option key={i} value={i}>{i + 1}-р мөр: {r.slice(0, 4).map(c => String(c ?? '')).join(' | ').slice(0, 40)}</option>
                       ))}
                     </select>
@@ -588,7 +732,7 @@ export default function AdminEBilling() {
               <div className="bg-white border rounded-xl p-5">
                 <div className="flex flex-wrap gap-6 mb-4">
                   <div>
-                    <p className="text-xs text-gray-500">Тулгасан</p>
+                    <p className="text-xs text-gray-500">Бүртгэхэд бэлэн</p>
                     <p className="text-xl font-bold text-green-600">{matched.length}</p>
                   </div>
                   <div>
@@ -596,8 +740,8 @@ export default function AdminEBilling() {
                     <p className="text-xl font-bold">{matchedTotal.toLocaleString()}₮</p>
                   </div>
                   <div>
-                    <p className="text-xs text-gray-500">Айл олдоогүй</p>
-                    <p className="text-xl font-bold text-amber-600">{unmatched.length}</p>
+                    <p className="text-xs text-gray-500">Асуудалтай</p>
+                    <p className="text-xl font-bold text-amber-600">{problemRows.length}</p>
                   </div>
                   <div>
                     <p className="text-xs text-gray-500">Өмнө оруулсан</p>
@@ -605,57 +749,116 @@ export default function AdminEBilling() {
                   </div>
                 </div>
 
-                <div className="overflow-x-auto max-h-96 overflow-y-auto border rounded-lg">
+                {problemRows.length > 0 && (
+                  <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-3 leading-relaxed">
+                    Шар мөрүүд айл нь тодорхойгүй тул <b>бүртгэгдэхгүй</b>, бусад нь бүртгэгдэнэ. Мөр бүрийн ард
+                    шалтгаан бичигдсэн. QPay эсвэл утгагүй гүйлгээ бол тэр мөрний ард <b>байр, тоотыг</b> бичээрэй
+                    (жнь <b>{scheme ? '2-1 602' : '602'}</b>), тэгвэл ногоон болж бүртгэгдэнэ.
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 mb-3">
+                  {([['all', `Бүгд (${parsed.length})`], ['problem', `Асуудалтай (${problemRows.length})`]] as const).map(([k, label]) => (
+                    <button key={k} onClick={() => setView(k)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${view === k ? 'bg-gray-900 text-white border-gray-900' : 'bg-white text-gray-600'}`}>
+                      {label}
+                    </button>
+                  ))}
+                  {problemRows.length > 0 && (
+                    <button onClick={downloadProblems} className="ml-auto px-3 py-1.5 rounded-lg text-xs border text-gray-600">
+                      📥 Асуудалтай мөрүүдийг Excel-ээр татах
+                    </button>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto max-h-[32rem] overflow-y-auto border rounded-lg">
                   <table className="w-full text-sm">
-                    <thead className="bg-gray-50 sticky top-0">
+                    <thead className="bg-gray-50 sticky top-0 z-10">
                       <tr className="text-left text-xs text-gray-500">
                         <th className="px-3 py-2">Мөр</th>
+                        <th className="px-3 py-2">Огноо</th>
                         <th className="px-3 py-2">Код</th>
                         <th className="px-3 py-2">Гүйлгээний утга</th>
                         <th className="px-3 py-2">Илгээгч</th>
                         <th className="px-3 py-2 text-right">Дүн</th>
-                        <th className="px-3 py-2">Айл</th>
+                        <th className="px-3 py-2 min-w-[16rem]">Айл / засвар</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {parsed.slice(0, 300).map(p => (
-                        <tr key={p.rowNo} className={`border-t ${p.duplicate ? 'bg-gray-50 text-gray-400' : !p.resident ? 'bg-amber-50' : ''}`}>
-                          <td className="px-3 py-2 text-xs text-gray-400">{p.rowNo}</td>
-                          <td className="px-3 py-2">{p.code || '-'}</td>
-                          <td className="px-3 py-2 text-xs text-gray-500 max-w-xs truncate">{p.memo || '-'}</td>
-                          <td className="px-3 py-2 text-xs text-gray-500 max-w-[10rem] truncate">{p.payer || '-'}</td>
-                          <td className="px-3 py-2 text-right font-medium">{p.amount.toLocaleString()}₮</td>
-                          <td className="px-3 py-2">
-                            {p.duplicate ? (
-                              <span className="text-xs">өмнө оруулсан</span>
-                            ) : p.resident ? (
-                              <span>
-                                {p.resident.name} <span className="text-gray-400">({[p.resident.building, p.resident.apartment].filter(Boolean).join(' ')})</span>
-                                {p.matchedBy === 'memo' && <span className="ml-1 text-[10px] text-blue-500">утгаас</span>}
-                                {p.matchedBy === 'manual' && (
-                                  <button onClick={() => setPicks(s => { const n = { ...s }; delete n[p.rowNo]; return n; })}
-                                    className="ml-1 text-[10px] text-gray-400 hover:text-red-500">✕ солих</button>
-                                )}
-                              </span>
-                            ) : p.candidates.length ? (
-                              <select value="" onChange={e => setPicks(s => ({ ...s, [p.rowNo]: Number(e.target.value) }))}
-                                className="text-xs border border-amber-400 rounded px-1 py-0.5 bg-white">
-                                <option value="">⚠ {p.candidates.length > 1 ? `${p.candidates[0].apartment} тоот ${p.candidates.length} блокт байна` : 'Байр нь тодорхойгүй'} — шалгаад сонгох</option>
-                                {p.candidates.map(r => (
-                                  <option key={r.id} value={r.id}>{[r.building, r.apartment].filter(Boolean).join(' ')} — {r.name}</option>
-                                ))}
-                              </select>
-                            ) : (
-                              <span className="text-amber-700 text-xs">олдсонгүй — гараар бүртгэнэ</span>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
+                      {(view === 'problem' ? problemRows : parsed.slice(0, 500)).map(p => {
+                        const err = rowErrors[p.rowNo];
+                        const hasFix = fixes[p.rowNo] !== undefined;
+                        const showEditor = !p.duplicate && (!p.resident || !!err || hasFix || editing.has(p.rowNo));
+                        const bad = !p.duplicate && (!p.resident || !!err);
+                        return (
+                          <tr key={p.rowNo} className={`border-t align-top ${p.duplicate ? 'bg-gray-50 text-gray-400' : bad ? 'bg-amber-50' : ''}`}>
+                            <td className="px-3 py-2 text-xs text-gray-400">{p.rowNo}</td>
+                            <td className="px-3 py-2 text-xs text-gray-500 whitespace-nowrap">{p.paidAt ? localDay(p.paidAt) : '-'}</td>
+                            <td className="px-3 py-2">{p.code || '-'}</td>
+                            <td className="px-3 py-2 text-xs text-gray-500 max-w-xs break-words">{p.memo || <span className="text-amber-700">(хоосон)</span>}</td>
+                            <td className="px-3 py-2 text-xs text-gray-500 max-w-[10rem] truncate">{p.payer || '-'}</td>
+                            <td className="px-3 py-2 text-right font-medium whitespace-nowrap">{p.amount.toLocaleString()}₮</td>
+                            <td className="px-3 py-2">
+                              {p.duplicate ? (
+                                <span className="text-xs">{p.reason}</span>
+                              ) : (
+                                <div className="space-y-1">
+                                  {p.resident && (
+                                    <div>
+                                      <span className={err ? 'line-through text-gray-400' : ''}>
+                                        {p.resident.name} <span className="text-gray-400">({[p.resident.building, p.resident.apartment].filter(Boolean).join(' ')})</span>
+                                      </span>
+                                      {p.matchedBy === 'memo' && <span className="ml-1 text-[10px] text-blue-500">утгаас</span>}
+                                      {p.matchedBy === 'manual' && <span className="ml-1 text-[10px] text-purple-600">гараар</span>}
+                                      {!showEditor && (
+                                        <button onClick={() => setEditing(s => new Set(s).add(p.rowNo))}
+                                          className="ml-2 text-[11px] text-gray-400 hover:text-blue-600">✎ засах</button>
+                                      )}
+                                      {picks[p.rowNo] && !hasFix && (
+                                        <button onClick={() => setPicks(s => { const n = { ...s }; delete n[p.rowNo]; return n; })}
+                                          className="ml-1 text-[10px] text-gray-400 hover:text-red-500">✕ солих</button>
+                                      )}
+                                    </div>
+                                  )}
+                                  {p.reason && <p className={`text-xs ${err ? 'text-red-600' : 'text-amber-800'}`}>⚠ {p.reason}</p>}
+                                  {showEditor && (
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        value={fixes[p.rowNo] ?? ''}
+                                        onChange={e => setFix(p.rowNo, e.target.value)}
+                                        placeholder={scheme ? 'байр тоот, жнь 2-1 602' : 'тоот, жнь 602'}
+                                        className="w-40 text-xs border border-amber-400 rounded px-2 py-1 bg-white"
+                                      />
+                                      {(hasFix || editing.has(p.rowNo)) && (
+                                        <button
+                                          onClick={() => {
+                                            setFixes(s => { const n = { ...s }; delete n[p.rowNo]; return n; });
+                                            setEditing(s => { const n = new Set(s); n.delete(p.rowNo); return n; });
+                                          }}
+                                          className="text-[11px] text-gray-400 hover:text-red-500" title="Засварыг болиулах">✕</button>
+                                      )}
+                                    </div>
+                                  )}
+                                  {!p.resident && p.candidates.length > 0 && (
+                                    <select value="" onChange={e => setPicks(s => ({ ...s, [p.rowNo]: Number(e.target.value) }))}
+                                      className="text-xs border border-amber-400 rounded px-1 py-0.5 bg-white max-w-[16rem]">
+                                      <option value="">— айлаа сонгох —</option>
+                                      {p.candidates.map(r => (
+                                        <option key={r.id} value={r.id}>{[r.building, r.apartment].filter(Boolean).join(' ')} — {r.name}</option>
+                                      ))}
+                                    </select>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
-                {parsed.length > 300 && (
-                  <p className="text-xs text-gray-400 mt-2">Эхний 300 мөрийг харуулав. Бүгд бүртгэгдэнэ.</p>
+                {view === 'all' && parsed.length > 500 && (
+                  <p className="text-xs text-gray-400 mt-2">Эхний 500 мөрийг харуулав. Бүгд бүртгэгдэнэ. Асуудалтай мөрүүдийг бүгдийг нь «Асуудалтай» товчоор харна.</p>
                 )}
 
                 <div className="flex gap-2 mt-4">

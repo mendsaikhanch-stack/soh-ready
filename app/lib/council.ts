@@ -19,6 +19,7 @@ export interface CouncilMember {
   council: Council;
   name: string;
   phone: string; // board_members.phone_number — proposal_voters-тэй тулгана
+  position: string | null; // «ТУЗ-ийн дарга», «нарийн бичиг» гэх мэт
 }
 
 /** Bearer токеноос Supabase хэрэглэгчийг гаргана. */
@@ -47,7 +48,7 @@ export async function resolveCouncil(req: Request, sokhId: number): Promise<Coun
 
   const { data: members } = await supabaseAdmin
     .from('board_members')
-    .select('resident_id, council, full_name, phone_number')
+    .select('resident_id, council, full_name, phone_number, position')
     .eq('sokh_id', sokhId)
     .in('resident_id', residents.map((r) => r.id));
   if (!members || members.length === 0) return null;
@@ -57,7 +58,10 @@ export async function resolveCouncil(req: Request, sokhId: number): Promise<Coun
     if (!r) continue;
     const phone = normalizePhone(String(m.phone_number || ''));
     if (phone.length === 8 && normalizePhone(String(r.phone || '')) === phone) {
-      return { residentId: r.id as number, council: m.council as Council, name: m.full_name as string, phone };
+      return {
+        residentId: r.id as number, council: m.council as Council, name: m.full_name as string, phone,
+        position: (m.position as string | null) ?? null,
+      };
     }
   }
   return null;

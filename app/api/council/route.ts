@@ -116,7 +116,7 @@ export async function POST(req: NextRequest) {
 }
 
 // ---------------- туслах ----------------
-const me = (m: CouncilMember) => ({ member: true, council: m.council, name: m.name, can_act: m.council === 'board' });
+const me = (m: CouncilMember) => ({ member: true, council: m.council, name: m.name, position: m.position, can_act: m.council === 'board' });
 
 async function summary(sokhId: number, m: CouncilMember) {
   const [{ data: reports }, { data: active }] = await Promise.all([

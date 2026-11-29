@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { useAuth } from '@/app/lib/auth-context';
 
@@ -23,6 +23,30 @@ export default function ProfilePage() {
   const [saving, setSaving] = useState(false);
   const [success, setSuccess] = useState(false);
   const [error, setError] = useState('');
+
+  // ТУЗ / Хяналтын зөвлөлийн гишүүн бол профайл дээр ялгарч харагдана
+  const [council, setCouncil] = useState<{
+    council: 'board' | 'audit'; position: string | null; unread: number; pending: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!session?.access_token) return;
+    let cancelled = false;
+    fetch(`/api/council?sokhId=${params.id}&view=summary`, {
+      headers: { Authorization: `Bearer ${session.access_token}` },
+    })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        if (cancelled || !d?.member) return;
+        setCouncil({
+          council: d.council === 'audit' ? 'audit' : 'board',
+          position: d.position || null,
+          unread: Number(d.unread_reports) || 0,
+          pending: Number(d.pending_votes) || 0,
+        });
+      })
+      .catch(() => { /* гишүүн биш гэж үзнэ */ });
+    return () => { cancelled = true; };
+  }, [session?.access_token, params.id]);
 
   // Нууц үг солих
   const [showPw, setShowPw] = useState(false);
@@ -136,7 +160,52 @@ export default function ProfilePage() {
             {profile?.name?.charAt(0) || '?'}
           </div>
           <p className="text-sm text-gray-500 mt-2">Тайлбар: {profile?.apartment}</p>
+          <div className="flex flex-wrap justify-center gap-1.5 mt-2">
+            {profile?.resident_type && (
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-gray-100 text-gray-600">
+                {RESIDENT_TYPES.find(t => t.value === profile.resident_type)?.label || profile.resident_type}
+              </span>
+            )}
+            {council && (
+              <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${council.council === 'audit' ? 'bg-purple-100 text-purple-700' : 'bg-blue-100 text-blue-700'}`}>
+                🏛 {council.council === 'audit' ? 'Хяналтын зөвлөлийн гишүүн' : 'ТУЗ-ийн гишүүн'}
+              </span>
+            )}
+          </div>
         </div>
+
+        {council && (
+          <button
+            onClick={() => router.push(`/sokh/${params.id}/council`)}
+            className="w-full text-left rounded-2xl bg-slate-800 text-white p-4 shadow-sm active:scale-[0.98] transition"
+          >
+            <div className="flex items-center gap-3">
+              <span className="text-3xl">🏛</span>
+              <div className="flex-1 min-w-0">
+                <p className="font-semibold">
+                  {council.council === 'audit' ? 'Хяналтын зөвлөл' : 'Төлөөлөн удирдах зөвлөл'}
+                  {council.position && <span className="font-normal text-white/70"> · {council.position}</span>}
+                </p>
+                <p className="text-xs text-white/70 mt-0.5">
+                  {council.council === 'audit'
+                    ? 'Тайлан, санхүү, санал хураалтын явц, гомдлыг хянах'
+                    : 'Санал хураалтад хариу өгөх, тайлан, санхүү, зөвлөлийн чат'}
+                </p>
+              </div>
+              <span className="text-white/40">›</span>
+            </div>
+            {(council.pending > 0 || council.unread > 0) && (
+              <div className="flex flex-wrap gap-2 mt-3">
+                {council.pending > 0 && (
+                  <span className="text-xs bg-red-500 px-2 py-0.5 rounded-full">🗳 {council.pending} санал хүлээж байна</span>
+                )}
+                {council.unread > 0 && (
+                  <span className="text-xs bg-white/15 px-2 py-0.5 rounded-full">📄 {council.unread} шинэ тайлан</span>
+                )}
+              </div>
+            )}
+          </button>
+        )}
 
         {/* Form */}
         <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 space-y-4">

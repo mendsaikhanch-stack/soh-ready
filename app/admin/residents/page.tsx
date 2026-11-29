@@ -30,9 +30,10 @@ interface Resident {
   bank_customer_code: string | null;
 }
 
-const emptyForm = { name: '', apartment: '', phone: '', debt: '0', area_sqm: '0', building: '', resident_type: '', monthly_fee: '', unit_kind: 'household', bank_customer_code: '' };
+const emptyForm = { name: '', apartment: '', phone: '', debt: '0', area_sqm: '0', building: '', resident_type: '', monthly_fee: '', unit_kind: 'household', bank_customer_code: '', council: '' };
 
 const TYPE_LABELS: Record<string, string> = { owner: 'Эзэмшигч', tenant: 'Түрээслэгч', family: 'Гэр бүл' };
+const COUNCIL_LABELS: Record<string, string> = { board: 'ТУЗ', audit: 'Хяналт' };
 // Нүдэнд ижил харагддаг латин → кирилл үсэг (/api/auth/register-ийнхтэй ижил)
 const LOOKALIKE: Record<string, string> = {
   a: 'а', b: 'б', c: 'с', e: 'е', o: 'о', p: 'р', x: 'х', y: 'у', k: 'к', m: 'м', t: 'т', h: 'н',
@@ -63,7 +64,9 @@ export default function AdminResidents() {
   const [platesByApt, setPlatesByApt] = useState<Record<string, string[]>>({}); // тоот → улсын дугаарууд
   const [agreementFor, setAgreementFor] = useState<number | null>(null);    // өрийн гэрээ байгуулах айл
   const [appById, setAppById] = useState<Record<number, AppUsageResident>>({}); // айл → апп-д нэвтэрсэн эсэх
-  const [onlyNoApp, setOnlyNoApp] = useState(false);                        // зөвхөн апп-д ороогүй айлыг харуулах
+  const [onlyNoApp, setOnlyNoApp] = useState(false);
+  // Ангилал: эзэмшил (owner/tenant/family) эсвэл зөвлөл (board/audit)
+  const [category, setCategory] = useState('');                        // зөвхөн апп-д ороогүй айлыг харуулах
   const [sokhId, setSokhId] = useState(0);
   // Хаягаар хайх: Байр → Орц → Тоот. Тоот ганц айлд таарвал тэр айлыг ганцаарчлан нээнэ.
   const [pathB, setPathB] = useState('');                                   // '' = бүх байр
@@ -325,6 +328,8 @@ export default function AdminResidents() {
   // олдсон айлыг тодруулж, түүн дээр нь аваачдаг (дарга хөршүүдийг нь хамт хардаг).
   const visible = residents.filter(r => {
     if (onlyNoApp && signedIn(r)) return false;
+    if (category === 'board' || category === 'audit') { if (councilById[r.id]?.council !== category) return false; }
+    else if (category && r.resident_type !== category) return false;
     if (!inPath(r, pathB, pathE)) return false;
     if (pathApt.trim() && !aptEq(r, pathApt)) return false;
     return true;
@@ -365,6 +370,7 @@ export default function AdminResidents() {
       monthly_fee: r.monthly_fee == null ? '' : String(r.monthly_fee),
       unit_kind: r.unit_kind === 'business' ? 'business' : 'household',
       bank_customer_code: r.bank_customer_code || '',
+      council: councilById[r.id]?.council || '',
     });
     setShowForm(true);
   };
@@ -393,7 +399,7 @@ export default function AdminResidents() {
     const prev = editId ? residents.find(r => r.id === editId) : null;
     const phoneChanged = !!prev && !!payload.phone && payload.phone !== (prev.phone || '');
 
-    const { error } = editId
+    const { data: saved, error } = editId
       ? await adminFrom('residents').update(payload).eq('id', editId)
       : await adminFrom('residents').insert([payload]);
 
@@ -401,6 +407,14 @@ export default function AdminResidents() {
     if (error) {
       alert(`Хадгалж чадсангүй: ${error}`);
       return;
+    }
+
+    // Зөвлөлийн тэмдэглэгээ өөрчлөгдсөн бол (утас хадгалагдсаны ДАРАА — сервер шинэ утсаар тэмдэглэнэ)
+    const savedId = editId ?? (Array.isArray(saved) ? (saved[0] as { id?: number } | undefined)?.id : undefined);
+    const prevCouncil = editId ? councilById[editId]?.council || '' : '';
+    const phoneMoved = !!prev && (payload.phone || '') !== (prev.phone || '');
+    if (savedId && (form.council !== prevCouncil || (form.council && phoneMoved))) {
+      await setCouncil({ id: savedId } as Resident, form.council);
     }
 
     setShowForm(false);
@@ -662,6 +676,14 @@ export default function AdminResidents() {
           <option value="family">Гэр бүлийн гишүүн</option>
         </select>
       </Field>
+      <Field label="Зөвлөл" hint="ТУЗ / Хяналтын гишүүнд апп дээр «🏛 Зөвлөл» хэсэг нээгдэнэ. Утас заавал байх ёстой.">
+        <select value={form.council} onChange={e => setForm({...form, council: e.target.value})}
+                className={`w-full border rounded-lg px-3 py-2 text-sm ${form.council ? 'text-blue-700 bg-blue-50' : 'text-gray-600'}`}>
+          <option value="">Гишүүн биш</option>
+          <option value="board">🏛 ТУЗ-ийн гишүүн</option>
+          <option value="audit">🏛 Хяналтын зөвлөлийн гишүүн</option>
+        </select>
+      </Field>
     </div>
   );
 
@@ -740,6 +762,16 @@ export default function AdminResidents() {
                  onChange={e => { setOnlyNoApp(e.target.checked); setMatchIdx(0); }} />
           Зөвхөн апп татаагүй айл
         </label>
+        <select value={category} onChange={e => { setCategory(e.target.value); setMatchIdx(0); }}
+                title="Эзэмшил эсвэл ТУЗ / Хяналтын зөвлөлөөр шүүх"
+                className="text-sm border rounded-lg px-2 py-1.5 text-gray-600">
+          <option value="">Бүх ангилал</option>
+          <option value="owner">Эзэмшигч</option>
+          <option value="tenant">Түрээслэгч</option>
+          <option value="family">Гэр бүлийн гишүүн</option>
+          <option value="board">🏛 ТУЗ ({Object.values(councilById).filter(c => c.council === 'board').length})</option>
+          <option value="audit">🏛 Хяналтын зөвлөл ({Object.values(councilById).filter(c => c.council === 'audit').length})</option>
+        </select>
       </div>
 
       {/* Хаягаар хайх: Байр → Орц → Тоот. Тоот олон байранд давтагддаг тул
@@ -918,6 +950,11 @@ export default function AdminResidents() {
                     </td>
                     <td className="px-3 py-2.5 text-gray-500">
                       {r.resident_type ? TYPE_LABELS[r.resident_type] || r.resident_type : <span className="text-gray-300">-</span>}
+                      {councilById[r.id] && (
+                        <span className={`ml-1 text-[10px] px-1.5 py-0.5 rounded-full ${councilById[r.id].council === 'board' ? 'bg-blue-100 text-blue-700' : 'bg-purple-100 text-purple-700'}`}>
+                          🏛 {COUNCIL_LABELS[councilById[r.id].council]}
+                        </span>
+                      )}
                     </td>
                     <td className="px-3 py-2.5 text-gray-500">{r.phone || '-'}</td>
                     <td className="px-3 py-2.5 whitespace-nowrap">
