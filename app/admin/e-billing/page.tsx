@@ -39,6 +39,8 @@ interface ParsedRow {
   duplicate: boolean;
   /** Бүртгэгдэхгүй байгаа шалтгаан — даргад ойлгомжтой товч тайлбар */
   reason: string;
+  /** Гүйлгээнд байсан Төрийн банкны 16 оронт хэрэглэгчийн код — бүртгэхэд айлд нь хадгална */
+  bankCode: string | null;
 }
 
 type ColumnKey = 'code' | 'amount' | 'date' | 'memo' | 'payer' | 'ref';
@@ -341,8 +343,26 @@ export default function AdminEBilling() {
       const uk = `${normB(r.building)}|${apt}`;
       if (r.building && (!byUnit.has(uk) || byUnit.get(uk)!.pending_claim)) byUnit.set(uk, r);
     }
+    // Тоот «04» ба «4» хоёрыг ижил гэж үзнэ
+    const unitGet = (b: string, apt: string) => byUnit.get(`${b}|${apt}`) || byUnit.get(`${b}|${String(parseInt(apt, 10))}`);
+
+    // Үсэгтэй байр: «33Б 73», «33 B BAIR 71», «33A-04», «33-Г 1ТООТ», «33ГBAIR 64», «33 В-БАЙР 81».
+    // Латин үсгийг монгол бичвэрийн дагуу: A→А, B→Б, V→В, G→Г, D→Д, E→Е. «33 BAIR 5» гэх мэт үгийн
+    // эхний үсгийг байрны үсэг гэж уншихгүй — үсгийн дараа үсэг үргэлжилбэл зөвхөн BAIR/БАЙР л зөвшөөрнө.
+    const LAT: Record<string, string> = { A: 'А', B: 'Б', V: 'В', G: 'Г', D: 'Д', E: 'Е' };
+    const findLetterUnit = (text: string): Resident | null => {
+      const re = /(?<!\d)(\d{1,4})\s*[-.]?\s*([A-ZА-ЯЁӨҮ])(?=[^A-ZА-ЯЁӨҮ]|$|BAIR|БАЙР)\s*[-.,]?\s*(?:BAIR|БАЙР)?\s*[-.,№]?\s*(\d{1,4})(?!\d)/g;
+      for (const m of text.toUpperCase().matchAll(re)) {
+        const hit = unitGet(`${m[1]}${LAT[m[2]] || m[2]}`, m[3]);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
     // Текстээс «блок-орц тоот» («2-1 602», «2-1-602», «2/1 602») эсвэл «байр тоот»-ыг хайна
     const findUnit = (text: string): Resident | null => {
+      const letter = findLetterUnit(text);
+      if (letter) return letter;
       const t = text.match(/\d{1,5}/g) || [];
       for (let i = 0; i < t.length; i++) {
         const hit = (t[i + 2] && byUnit.get(`${t[i]}-${t[i + 1]}|${t[i + 2]}`))
@@ -350,6 +370,70 @@ export default function AdminEBilling() {
         if (hit) return hit;
       }
       return null;
+    };
+
+    // ---- Төрийн банкны и-биллингийн 16 оронт код («2003140033400450_НЭР_СӨХ_2026/11») ----
+    // Банк айл бүрийг энэ кодоор бүртгэдэг: хороо(2) + байр(4) + корпус(1) + тоот(4) + өрх(1).
+    // Байрны дугаар, тоот нь кодонд шууд бий. «Корпус» орон аль байр болохыг (Аманхуур: 1=33А,
+    // 3=33Б, 4=33В, 5=33Г — цагаан толгойн дараалалгүй) дараах эх үүсвэрээс сурна:
+    //   1) кодтой бүртгэлтэй айлууд, 2) «33-3» гэх мэт байрны нэрийн 2 дахь тоо,
+    //   3) энэ хуулгын кодын ард бичигдсэн нэрийг бүртгэлийн нэртэй тулгаж.
+    const codeIn = (text: string) => text.match(/(?<!\d)(\d{16})(?!\d)/)?.[1] || null;
+    const lead = (b: string | null) => parseInt(String(b ?? ''), 10);
+    const nameKey = (s: string) => s.toUpperCase().replace(/[^А-ЯЁӨҮA-Z]/g, '');
+    const aptCands = (bair: number, apt: number) => residents.filter(r => !r.pending_claim
+      && parseInt(String(r.apartment), 10) === apt && (!r.building || lead(r.building) === bair));
+    const korpusMap = new Map<string, string>(); // `${bair}|${korpus}` → normB(building)
+    for (const r of residents) {
+      const d = decodeBankCode(r.bank_customer_code);
+      if (d && r.building) korpusMap.set(`${d.bair}|${d.korpus}`, normB(r.building));
+    }
+    {
+      const votes = new Map<string, Map<string, number>>();
+      for (let i = headerRow + 1; i < rawRows.length; i++) {
+        const row = rawRows[i];
+        const text = `${mapping.code >= 0 ? row[mapping.code] ?? '' : ''} ${mapping.memo >= 0 ? row[mapping.memo] ?? '' : ''}`;
+        const c = codeIn(text);
+        const d = decodeBankCode(c);
+        if (!c || !d) continue;
+        // «2003…_Н.БАТЖАРГАЛ_СӨХ_2026/10» → «БАТЖАРГАЛ»
+        const after = text.slice(text.indexOf(c) + 16).split(/_СӨХ|_SOH/i)[0];
+        const nm = nameKey(after.split(/[._,\s]+/).filter(w => nameKey(w).length >= 3).pop() || '');
+        if (nm.length < 3) continue;
+        for (const r of aptCands(+d.bair, +d.haalga)) {
+          if (!r.building || !nameKey(r.name).includes(nm.slice(0, 5))) continue;
+          const k = `${d.bair}|${d.korpus}`;
+          const m = votes.get(k) || new Map<string, number>();
+          m.set(normB(r.building), (m.get(normB(r.building)) || 0) + 1);
+          votes.set(k, m);
+        }
+      }
+      for (const [k, m] of votes) {
+        if (korpusMap.has(k)) continue;
+        const [best, second] = [...m.entries()].sort((a, b) => b[1] - a[1]);
+        if (best[1] >= 2 && best[1] >= 2 * (second?.[1] || 0)) korpusMap.set(k, best[0]);
+      }
+    }
+    const matchBankCode = (text: string): Hit | null => {
+      const c = codeIn(text);
+      if (!c) return null;
+      if (byCode.has(c)) return { resident: byCode.get(c)!, candidates: [], invalid: false };
+      const d = decodeBankCode(c);
+      if (!d) return null;
+      let list = aptCands(+d.bair, +d.haalga);
+      const b = korpusMap.get(`${d.bair}|${d.korpus}`);
+      if (b) {
+        // Корпус аль байр болох нь мэдэгдэж байгаа — өөр байрны ганц тоотод автоматаар оноохгүй
+        const f = list.filter(r => normB(r.building) === b);
+        if (!f.length) return { resident: null, candidates: list, invalid: !list.length };
+        list = f;
+      } else if (list.length > 1) {
+        // «33-3» маягийн нэр: 2 дахь тоо нь корпус
+        const bySuffix = list.filter(r => normB(r.building).split('-')[1] === d.korpus);
+        if (bySuffix.length) list = bySuffix;
+      }
+      if (list.length === 1) return { resident: list[0], candidates: [], invalid: false };
+      return { resident: null, candidates: list, invalid: list.length === 0 };
     };
 
     // Нэг текстээс айл хайна (хэрэглэгчийн код → блок+тоот → тоот). Банкны утга ба даргын засварт хоёуланд нь.
@@ -362,6 +446,8 @@ export default function AdminEBilling() {
       const t = text.trim();
       if (!t) return { resident: null, candidates: [], invalid: false };
       if (byCode.has(t)) return { resident: byCode.get(t)!, candidates: [], invalid: false };
+      const bc = matchBankCode(t);
+      if (bc && (bc.resident || bc.candidates.length)) return bc;
       // Тоотын схемтэй СӨХ: банкны SMS-тэй ИЖИЛ хаяг танигч. Энгийн «эхний тоо» хайлтыг ХЭРЭГЛЭХГҮЙ —
       // «202R BAIR … 1306» утгад байрны дугаар (202)-ыг тоот гэж уншиж өөр айлд оруулдаг байсан (2026-11-27).
       if (scheme) {
@@ -399,6 +485,8 @@ export default function AdminEBilling() {
       const memo = mapping.memo >= 0 ? String(row[mapping.memo] ?? '').trim() : '';
       const payer = mapping.payer >= 0 ? String(row[mapping.payer] ?? '').trim() : '';
       const paidAt = mapping.date >= 0 ? parseDate(row[mapping.date]) : null;
+      // Хуулгын доод талын «нийт орлого» мөр — огноо, утга, код аль нь ч алга. Гүйлгээ биш.
+      if (mapping.date >= 0 && !paidAt && !memo && !code) continue;
       const fix = (fixes[rowNo] || '').trim();
 
       let resident: Resident | null = null;
@@ -414,7 +502,10 @@ export default function AdminEBilling() {
         if (resident) matchedBy = 'manual';
       } else {
         // Тулгах дараалал: хэрэглэгчийн код → тоот → гүйлгээний утган дахь тоо
-        if (code) {
+        const bc = matchBankCode(`${code} ${memo}`);
+        if (bc?.resident) { resident = bc.resident; matchedBy = 'code'; }
+        else if (bc?.candidates.length) candidates = bc.candidates;
+        if (code && !resident) {
           const list = byApt.get(code) || [];
           const unit = findUnit(code);
           if (byCode.has(code)) { resident = byCode.get(code)!; matchedBy = 'code'; }
@@ -457,6 +548,8 @@ export default function AdminEBilling() {
         || txnCodes(`${refCell} ${code} ${memo}`).some(c => existingCodes.has(c));
 
       // Шалтгаан — даргад ойлгомжтой, товч. Гүйлгээний код (QPAY…, SX…) нь тоот биш.
+      const rowCode = codeIn(`${code} ${memo}`);
+      const rowDec = decodeBankCode(rowCode);
       const memoHasDigits = /\d/.test(memo.replace(/\b(?:SX|XB)\d{6,}\b|QPAY\s*\d{9,}/gi, ''));
       let reason = '';
       if (fileDuplicate) reason = 'Энэ файлд давхар орсон гүйлгээ (ижил гүйлгээний дугаартай)';
@@ -467,10 +560,14 @@ export default function AdminEBilling() {
           reason = candidates.length
             ? `«${fix}» тоот олон байр/блокт байна — айлаа сонгоно уу`
             : `«${fix}» гэсэн байр/тоот бүртгэлд олдсонгүй`;
+        } else if (/зогсоол|гараж|граж|garaj|graj|garage|parking|түрээс/i.test(memo)) {
+          reason = `Зогсоол / гараж / түрээсийн төлбөр бололтой (СӨХ-ийн хураамж биш байж магадгүй) — айл бол байр, тоотыг бичнэ үү`;
         } else if (candidates.length) {
           reason = candidates.length > 1
             ? `${candidates[0].apartment} тоот ${candidates.length} байр/блокт байна — айлаа сонгоно уу`
             : 'Байр нь тодорхойгүй — шалгаад сонгоно уу';
+        } else if (rowDec) {
+          reason = `Банкны код: байр ${rowDec.bair}, корпус ${rowDec.korpus}, тоот ${rowDec.haalga} — бүртгэлд олдсонгүй, байр тоотыг бичнэ үү`;
         } else if (!memo && !code) {
           reason = 'Гүйлгээний утга хоосон (QPay, карт эсвэл өөр сувгаар) — байр, тоотыг бичнэ үү';
         } else if (!code && !memoHasDigits) {
@@ -486,7 +583,7 @@ export default function AdminEBilling() {
 
       out.push({
         rowNo, code, amount, paidAt, memo, payer, externalRef,
-        resident, matchedBy, candidates, duplicate, reason,
+        resident, matchedBy, candidates, duplicate, reason, bankCode: rowCode,
       });
     }
     return out;
@@ -569,12 +666,28 @@ export default function AdminEBilling() {
       if (error) debtFailed++;
     }
 
+    // Банкны кодыг айлд нь хадгална (кодгүй эсвэл тоотоор түр бөглөсөн бол) — дараагийн хуулгад шууд
+    // танигдаж, банк руу илгээх нэхэмжлэх ч зөв кодтой гарна. Нэг код хоёр айлд очихгүй.
+    const taken = new Set(residents.map(r => String(r.bank_customer_code || '').trim()).filter(c => /^\d{16}$/.test(c)));
+    const learn = new Map<number, string>();
+    for (const p of ok) {
+      const c = p.bankCode;
+      const r = p.resident!;
+      if (!c || taken.has(c) || /^\d{16}$/.test(String(r.bank_customer_code || '').trim()) || learn.has(r.id)) continue;
+      learn.set(r.id, c);
+      taken.add(c);
+    }
+    for (const [id, c] of learn) {
+      await adminFrom('residents').update({ bank_customer_code: c }).eq('id', id);
+    }
+
     const okTotal = ok.reduce((s, p) => s + p.amount, 0);
     const left = unmatched.length + Object.keys(errs).length;
     setRowErrors(errs);
     setApplying(false);
     setResult(
       `✅ ${ok.length} гүйлгээ бүртгэгдэж, ${byResident.size} айлын өр шинэчлэгдлээ (${okTotal.toLocaleString()}₮).` +
+      (learn.size ? ` ${learn.size} айлд банкны код хадгалагдлаа.` : '') +
       (left ? ` ⚠️ ${left} мөр бүртгэгдсэнгүй — доорх «Асуудалтай» мөрүүдийн шалтгааныг харж, ард нь засаад дахин бүртгэнэ үү.` : '') +
       (debtFailed ? ` ⚠️ ${debtFailed} айлын өр шинэчлэгдсэнгүй — Оршин суугчид хэсгээс шалгана уу.` : '')
     );
@@ -740,6 +853,14 @@ export default function AdminEBilling() {
                     <p className="text-xl font-bold">{matchedTotal.toLocaleString()}₮</p>
                   </div>
                   <div>
+                    <p className="text-xs text-gray-500">Суваг</p>
+                    <p className="text-xs mt-1 leading-5">
+                      🏦 и-биллинг код <b>{matched.filter(p => p.matchedBy === 'code' && p.bankCode).length}</b><br />
+                      шилжүүлэг · утгаас <b>{matched.filter(p => p.matchedBy === 'memo').length}</b>
+                      {matched.some(p => p.matchedBy === 'manual') && <> · гараар <b>{matched.filter(p => p.matchedBy === 'manual').length}</b></>}
+                    </p>
+                  </div>
+                  <div>
                     <p className="text-xs text-gray-500">Асуудалтай</p>
                     <p className="text-xl font-bold text-amber-600">{problemRows.length}</p>
                   </div>
@@ -808,7 +929,14 @@ export default function AdminEBilling() {
                                       <span className={err ? 'line-through text-gray-400' : ''}>
                                         {p.resident.name} <span className="text-gray-400">({[p.resident.building, p.resident.apartment].filter(Boolean).join(' ')})</span>
                                       </span>
-                                      {p.matchedBy === 'memo' && <span className="ml-1 text-[10px] text-blue-500">утгаас</span>}
+                                      {p.matchedBy === 'code' && p.bankCode && (
+                                        <span className="ml-1 text-[10px] px-1.5 rounded bg-emerald-50 text-emerald-700"
+                                          title={`Төрийн банкны и-биллинг код ${p.bankCode}`}>🏦 и-биллинг код</span>
+                                      )}
+                                      {p.matchedBy === 'memo' && (
+                                        <span className="ml-1 text-[10px] px-1.5 rounded bg-blue-50 text-blue-600"
+                                          title="Өөр банк / сувгаар шилжүүлсэн — гүйлгээний утган дахь байр, тоотоор таньсан">шилжүүлэг · утгаас</span>
+                                      )}
                                       {p.matchedBy === 'manual' && <span className="ml-1 text-[10px] text-purple-600">гараар</span>}
                                       {!showEditor && (
                                         <button onClick={() => setEditing(s => new Set(s).add(p.rowNo))}
