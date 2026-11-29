@@ -13,7 +13,7 @@ import * as XLSX from 'xlsx';
 import { adminFrom } from '@/app/lib/admin-db';
 import { getAdminSokhId } from '@/app/lib/admin-config';
 import { num, parseDate, localDay } from '@/app/lib/finance/statement-parse';
-import { EXPENSE_CATEGORIES, TRANSFER, getExpenseCategory, guessExpenseCategory } from '@/app/lib/finance/expense-categories';
+import { EXPENSE_CATEGORIES, TRANSFER, getExpenseCategory, guessExpenseCategory, isPerson } from '@/app/lib/finance/expense-categories';
 
 const EXPENSE_HINTS = ['зарлага', 'дебит', 'debit', 'гарсан', 'withdrawal'];
 const ACCOUNT_HINTS = ['харьцсан данс', 'эсрэг данс', 'харилцагчийн данс', 'counterparty account', 'данс'];
@@ -38,6 +38,8 @@ interface ExpRow {
   account: string;
   ref: string;
   guess: string | null;
+  /** Өмнөх хуулгад дарга энэ компанийг ингэж ангилсан */
+  learned: boolean;
   category: string;
   duplicate: boolean;
 }
@@ -58,6 +60,9 @@ export default function ExpenseImport({ rawRows, headerRow, dateCol, memoCol, re
   const [accCol, setAccCol] = useState(-1);
   const [cats, setCats] = useState<Record<number, string>>({});
   const [refs, setRefs] = useState<Set<string>>(new Set());
+  // Өмнөх импортоос суралцсан ангилал: компанийн данс/нэр → ангилал (хувь хүнд хэрэглэхгүй —
+  // нэг хүнд өөр өөр зүйлд мөнгө шилжүүлдэг, жнь дарга хог, хаалга, дэвсгэрийн зардлыг нөхүүлдэг)
+  const [learnedMap, setLearnedMap] = useState<Map<string, string>>(new Map());
   const [migrationMissing, setMigrationMissing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
@@ -76,16 +81,25 @@ export default function ExpenseImport({ rawRows, headerRow, dateCol, memoCol, re
 
   const loadRefs = useCallback(async () => {
     const out = new Set<string>();
+    const learned = new Map<string, string>();
     for (let from = 0; ; from += 1000) {
-      const { data, error } = await adminFrom('budget_items').select('external_ref')
+      const { data, error } = await adminFrom('budget_items').select('external_ref, category, counterparty, counterparty_account')
         .not('external_ref', 'is', null).order('id', { ascending: true }).range(from, from + 999);
       if (error) { setMigrationMissing(true); return; }
-      const page = (data as unknown as { external_ref: string }[]) || [];
-      for (const r of page) out.add(r.external_ref);
+      const page = (data as unknown as { external_ref: string; category: string | null; counterparty: string | null; counterparty_account: string | null }[]) || [];
+      for (const r of page) {
+        out.add(r.external_ref);
+        // Сүүлийнх нь ялна (id өсөх дарааллаар уншиж байгаа)
+        if (r.category && r.counterparty && !isPerson(r.counterparty)) {
+          if (r.counterparty_account) learned.set(`a:${r.counterparty_account}`, r.category);
+          learned.set(`n:${r.counterparty.trim().toUpperCase()}`, r.category);
+        }
+      }
       if (page.length < 1000) break;
     }
     setMigrationMissing(false);
     setRefs(out);
+    setLearnedMap(learned);
   }, []);
   useEffect(() => { loadRefs(); }, [loadRefs]);
 
@@ -107,15 +121,19 @@ export default function ExpenseImport({ rawRows, headerRow, dateCol, memoCol, re
       const n = seen.get(ref) || 0;
       seen.set(ref, n + 1);
       if (n > 0) ref = `${ref}#${n + 1}`;
-      const guess = guessExpenseCategory(memo, counterparty, account);
+      const company = !!counterparty && !isPerson(counterparty, memo);
+      const learnedCat = company
+        ? learnedMap.get(`a:${account}`) || learnedMap.get(`n:${counterparty.toUpperCase()}`) || null
+        : null;
+      const guess = learnedCat || guessExpenseCategory(memo, counterparty, account);
       out.push({
-        rowNo: i + 1, paidAt, amount, memo, counterparty, account, ref, guess,
+        rowNo: i + 1, paidAt, amount, memo, counterparty, account, ref, guess, learned: !!learnedCat,
         category: cats[i + 1] ?? guess ?? 'other',
         duplicate: refs.has(ref),
       });
     }
     return out;
-  }, [rawRows, headerRow, expCol, amountCol, memoCol, dateCol, nameCol, accCol, refCol, cats, refs]);
+  }, [rawRows, headerRow, expCol, amountCol, memoCol, dateCol, nameCol, accCol, refCol, cats, refs, learnedMap]);
 
   const toImport = rows.filter((r) => !r.duplicate && r.category !== TRANSFER);
   const total = toImport.reduce((s, r) => s + r.amount, 0);
@@ -191,8 +209,10 @@ export default function ExpenseImport({ rawRows, headerRow, dateCol, memoCol, re
       {open && (
         <>
           <p className="text-xs text-gray-500 mt-1 mb-3">
-            Хуулгын зарлагыг ангилалтай нь зардлын бүртгэлд оруулна. Санхүүгийн тайлан, НДШ, татварын тайлан эндээс бүрдэнэ.
-            Ангиллыг мөр бүрт сольж болно. «Өөрийн данс хооронд» гэж сонгосон мөр зардалд орохгүй.
+            Хуулгын зарлагыг <b>зориулалтаар нь</b> ангилж зардлын бүртгэлд оруулна: хүнд олгосон хөлс → цалин, хөдөлмөрийн хөлс;
+            саван, шүүр → цэвэрлэгээний материал; гэрэл, сэлбэг → засвар; хор, цаас → удирдлагын зардал.
+            Ангиллыг мөр бүрт сольж болно — компанийн гүйлгээний сонголтыг дараагийн хуулгад санана.
+            «Өөрийн данс хооронд» гэж сонгосон мөр зардалд орохгүй.
           </p>
 
           {migrationMissing && (
@@ -256,6 +276,9 @@ export default function ExpenseImport({ rawRows, headerRow, dateCol, memoCol, re
                           </select>
                         )}
                         {unsure && <p className="text-[10px] text-amber-700 mt-0.5">ангилал тодорхойгүй — шалгана уу</p>}
+                        {r.learned && cats[r.rowNo] === undefined && !r.duplicate && (
+                          <p className="text-[10px] text-blue-600 mt-0.5">өмнөх сонголтоор</p>
+                        )}
                       </td>
                     </tr>
                   );
