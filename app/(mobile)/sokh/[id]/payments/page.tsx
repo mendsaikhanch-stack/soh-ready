@@ -448,7 +448,11 @@ export default function PaymentsPage() {
   };
 
   // Гүйлгээний утга — дарга мөнгө хэн төлснийг үүгээр таних тул тоот заавал орно
-  const transferRef = profile?.apartment ? `${profile.apartment} тоот` : 'Тоотоо бичнэ үү';
+  // Байргүй «806 тоот» нь олон байртай СӨХ-д (ICTown: 6 блок) хэн болохыг тодорхойлдоггүй байв.
+  // «2-1 806 тоот» / «33Б 73 тоот» хэлбэрийг хуулга оруулахад шууд таньдаг.
+  const transferRef = profile?.apartment
+    ? `${profile.building ? `${profile.building} ` : ''}${profile.apartment} тоот`
+    : 'Тоотоо бичнэ үү';
 
   const copy = async (text: string, label: string) => {
     try {
@@ -793,6 +797,25 @@ export default function PaymentsPage() {
                         </div>
                       </>
                     )}
+                    {/* Гүйлгээний утга — QR-аас ӨМНӨ: QR уншуулахад утга автоматаар бөглөгддөггүй тул
+                        эхлээд хуулж аваад банкны аппын «утга» талбарт буулгана. */}
+                    <div className="bg-white border-2 border-amber-300 rounded-xl px-3 py-2.5 mb-3">
+                      <p className="text-[11px] text-amber-800 font-medium">1. Гүйлгээний утгаа хуулж аваарай</p>
+                      <div className="flex items-center justify-between gap-2 mt-1">
+                        <p className="font-bold text-lg truncate">{transferRef}</p>
+                        <button
+                          onClick={() => copy(transferRef, 'ref')}
+                          className={`text-sm font-semibold shrink-0 px-3 py-1.5 rounded-lg ${
+                            copied === 'ref' ? 'bg-green-600 text-white' : 'bg-amber-500 text-white'}`}
+                        >
+                          {copied === 'ref' ? 'Хууллаа ✓' : '📋 Хуулах'}
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-gray-500 mt-1">
+                        2. Банкны аппад {bankAccount.qr_image_url ? 'QR уншуулаад' : 'шилжүүлэхдээ'} «Гүйлгээний утга» талбарт буулгана уу
+                      </p>
+                    </div>
+
                     {bankAccount.qr_image_url ? (
                       <>
                         <div className="bg-white rounded-xl p-3 mb-3">
@@ -803,7 +826,7 @@ export default function PaymentsPage() {
                           />
                         </div>
                         <p className="text-xs text-gray-600 text-center mb-4">
-                          Банкны аппаараа QR-ыг уншуулж, доорх дүн, гүйлгээний утгыг оруулна уу
+                          Банкны аппаараа QR-ыг уншуулж, дүн болон хуулсан утгаа оруулна уу
                         </p>
                       </>
                     ) : (
@@ -840,18 +863,6 @@ export default function PaymentsPage() {
                         </button>
                       </div>
 
-                      <div className="flex items-center justify-between gap-2 bg-white rounded-xl px-3 py-2.5">
-                        <div className="min-w-0">
-                          <p className="text-[10px] text-gray-400">Гүйлгээний утга</p>
-                          <p className="font-bold text-base truncate">{transferRef}</p>
-                        </div>
-                        <button
-                          onClick={() => copy(transferRef, 'ref')}
-                          className="text-xs text-blue-600 font-medium shrink-0 px-2 py-1"
-                        >
-                          {copied === 'ref' ? 'Хууллаа ✓' : 'Хуулах'}
-                        </button>
-                      </div>
                     </div>
 
                     <p className="text-[11px] text-amber-700 bg-amber-50 rounded-lg p-2.5 mt-3 leading-relaxed">

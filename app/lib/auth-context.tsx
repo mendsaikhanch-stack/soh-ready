@@ -9,6 +9,8 @@ interface UserProfile {
   name: string;
   phone: string;
   apartment: string;
+  /** Байр / блок-орц («2-1», «33Б») — гүйлгээний утгад тоотын хамт бичнэ */
+  building: string | null;
   sokh_id: number;
   debt: number;
   resident_type: string | null;
@@ -95,6 +97,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         name: data.name,
         phone: data.phone,
         apartment: data.apartment,
+        building: data.building ?? null,
         sokh_id: data.sokh_id,
         debt: data.debt,
         resident_type: data.resident_type ?? null,
