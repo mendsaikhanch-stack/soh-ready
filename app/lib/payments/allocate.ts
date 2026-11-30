@@ -81,8 +81,15 @@ export async function writeAllocatedPayment(input: {
   txnPrefix: string;
   open?: AllocInvoice[];
   nowIso?: string;
+  /** Банкны хуулгын гүйлгээний огноо — payments.paid_at (тайлант сар зөв орно) */
+  paidAt?: string;
+  /** Банкны хуулгын түлхүүр; эхний мөрд яг ийм, дараагийнхад `${ref}|2`… (unique index) */
+  externalRef?: string;
+  source?: string;
 }) {
   const nowIso = input.nowIso || new Date().toISOString();
+  const paidAt = input.paidAt || nowIso;
+  let n = 0;
   const open = input.open || (await openInvoicesOldestFirst(input.residentId));
   const { parts, advance } = planAllocation(open, input.amount);
   const applied: { invoice_id: number | null; month: string | null; amount: number; payment_id: number }[] = [];
@@ -92,7 +99,9 @@ export async function writeAllocatedPayment(input: {
       resident_id: input.residentId, sokh_id: input.sokhId, invoice_id: invoiceId, amount: amt,
       description: label.slice(0, 300), provider: input.provider,
       provider_txn_id: `${input.txnPrefix}:${invoiceId ?? 'advance'}`,
-      status: 'paid', paid_at: nowIso, updated_at: nowIso,
+      status: 'paid', paid_at: paidAt, updated_at: nowIso,
+      ...(input.externalRef ? { external_ref: n++ ? `${input.externalRef}|${n}` : input.externalRef } : {}),
+      ...(input.source ? { source: input.source } : {}),
     }).select('id').single();
     if (error || !data) throw new Error(error?.message || 'payment insert');
     return data.id as number;

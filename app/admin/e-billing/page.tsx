@@ -48,7 +48,14 @@ interface ParsedRow {
   bankCode: string | null;
   /** Айлтай тулгагдаагүй орлогыг СӨХ-ийн бусад орлого (зогсоол, түрээс…) гэж бүртгэх ангилал */
   incomeCat: string | null;
+  /** «Би шилжүүлсэн» мэдэгдэл / гараар аль хэдийн бүртгэгдсэн төлбөртэй таарсан (давхар оруулахгүй) */
+  priorDup: boolean;
 }
+
+/** Хуулгын банкны кодгүйгээр өмнө бүртгэгдсэн төлбөр («Би шилжүүлсэн», гараар) — нэг мэдэгдэл = нэг бүлэг */
+interface PriorPay { resident_id: number; amount: number; day: string; label: string }
+
+const dayNum = (d: string) => Math.round(Date.parse(`${d}T00:00:00Z`) / 86400000);
 
 type ColumnKey = 'code' | 'amount' | 'date' | 'memo' | 'payer' | 'ref';
 
@@ -70,7 +77,7 @@ const HEADER_HINTS: Record<ColumnKey, string[]> = {
   amount: ['орлого', 'credit', 'кредит', 'тушаасан', 'гүйлгээний дүн', 'дүн', 'дун', 'amount', 'мөнгөн дүн'],
   date: ['гүйлгээний огноо', 'огноо', 'date', 'он сар'],
   memo: ['гүйлгээний утга', 'утга', 'тайлбар', 'description', 'memo', 'narrative', 'гүйлгээний тайлбар'],
-  payer: ['харилцагчийн нэр', 'илгээгч', 'эсрэг талын нэр', 'payer', 'нэр'],
+  payer: ['харилцагчийн нэр', 'илгээгч', 'эсрэг талын нэр', 'харьцсан данс', 'payer', 'нэр'],
   ref: ['гүйлгээний дугаар', 'баримтын дугаар', 'дансны хуулгын дугаар', 'ref', 'reference', 'txn'],
 };
 
@@ -126,6 +133,9 @@ export default function AdminEBilling() {
   const [view, setView] = useState<'all' | 'problem'>('all');
   // rowNo → бусад орлогын ангилал ('' = айлын төлбөр, бусад орлого биш)
   const [otherInc, setOtherInc] = useState<Record<number, string>>({});
+  const [priorPays, setPriorPays] = useState<PriorPay[]>([]);
+  /** «Энэ өөр төлбөр» — мэдэгдэлтэй таарсан ч дарга бүртгэхийг сонгосон мөрүүд */
+  const [forceNew, setForceNew] = useState<Set<number>>(new Set());
   // Тоотын схемтэй СӨХ (ICTown): гүйлгээний утгыг банкны SMS-тэй ижил дүрмээр уншина
   const [scheme, setScheme] = useState<UnitScheme | null>(null);
   const [applying, setApplying] = useState(false);
@@ -168,16 +178,38 @@ export default function AdminEBilling() {
       // Банкны гүйлгээний код (SX…/XB…/QPAY …) — банкны SMS-ээр аль хэдийн орсон гүйлгээг
       // и-биллингээр ДАХИН бүртгэхээс сэргийлнэ (ICTown 2026-11: 17 гүйлгээ хоёр удаа орсон).
       const codes = new Set<string>();
+      // Банкны кодгүй төлбөр («Би шилжүүлсэн» мэдэгдэл, гараар) — хуулгад ирэхэд ДАВХАР бүртгэхээс
+      // сэргийлнэ (ICTown 2026-11-30: 11/20-оос хойш 66 ийм төлбөр). Нэг мэдэгдэл олон нэхэмжлэхэд
+      // хуваагдсан байж болох тул provider_txn_id-ийн угтвараар бүлэглэнэ.
+      const groups = new Map<string, PriorPay>();
+      type PayRow = { id: number; resident_id: number; amount: number; paid_at: string | null; created_at: string;
+        provider_txn_id: string | null; external_ref: string | null; description: string | null };
       for (let from = 0; ; from += 1000) {
-        const { data: pays } = await adminFrom('payments').select('external_ref,description')
+        const { data: pays } = await adminFrom('payments')
+          .select('id,resident_id,amount,paid_at,created_at,provider_txn_id,external_ref,description')
           .in('resident_id', ids).order('id', { ascending: true }).range(from, from + 999);
-        const page = (pays as unknown as { external_ref: string | null; description: string | null }[]) || [];
+        const page = (pays as unknown as PayRow[]) || [];
         for (const p of page) {
-          if (p.external_ref) refs.add(p.external_ref);
-          for (const c of txnCodes(`${p.external_ref || ''} ${p.description || ''}`)) codes.add(c);
+          if (p.external_ref) {
+            refs.add(p.external_ref);
+            // Олон нэхэмжлэхэд хуваагдсан мөр «ref|2» — эх гүйлгээг «өмнө орсон» гэж танина
+            refs.add(p.external_ref.replace(/\|\d+$/, ''));
+          }
+          const cs = txnCodes(`${p.external_ref || ''} ${p.description || ''}`);
+          for (const c of cs) codes.add(c);
+          if (p.external_ref || cs.length) continue;
+          const tx = p.provider_txn_id || '';
+          const key = tx ? `${tx.split(':').slice(0, 2).join(':')}@${p.resident_id}` : `id:${p.id}`;
+          const g = groups.get(key) || {
+            resident_id: p.resident_id, amount: 0, day: localDay(p.paid_at || p.created_at),
+            label: tx.startsWith('notice:') ? '«Би шилжүүлсэн» мэдэгдлээр' : tx.startsWith('record:') ? 'гараар' : 'өмнө',
+          };
+          g.amount += Number(p.amount) || 0;
+          groups.set(key, g);
         }
         if (page.length < 1000) break;
       }
+      setPriorPays([...groups.values()]);
       // Бусад орлого болгож бүртгэсэн мөрүүд (budget_items) — дахин оруулахгүй
       const { data: incRefs } = await adminFrom('budget_items').select('external_ref')
         .eq('type', 'income').not('external_ref', 'is', null);
@@ -291,6 +323,7 @@ export default function AdminEBilling() {
       setEditing(new Set());
       setRowErrors({});
       setOtherInc({});
+      setForceNew(new Set());
       setView('all');
       setHeaderRow(bestRow);
       setMapping(guessMapping(rows[bestRow]));
@@ -452,6 +485,7 @@ export default function AdminEBilling() {
 
     const out: ParsedRow[] = [];
     const seenRefs = new Map<string, number>();
+    const usedPrior = new Set<number>();
     for (let i = headerRow + 1; i < rawRows.length; i++) {
       const row = rawRows[i];
       const amount = num(row[mapping.amount]);
@@ -521,8 +555,29 @@ export default function AdminEBilling() {
       const fileDuplicate = !!refCell && seen > 0;
       if (!refCell && seen > 0) externalRef = `${externalRef}#${seen + 1}`;
 
-      const duplicate = fileDuplicate || existingRefs.has(externalRef)
+      let duplicate = fileDuplicate || existingRefs.has(externalRef)
         || txnCodes(`${refCell} ${code} ${memo}`).some(c => existingCodes.has(c));
+
+      // Банкны кодгүйгээр аль хэдийн бүртгэгдсэн ижил айл, ижил дүн (гүйлгээнээс 3 хоног өмнө — 20 хоног хойш)
+      let priorDup = false;
+      let priorNote = '';
+      if (!duplicate && resident && !forceNew.has(rowNo)) {
+        const d = dayNum(localDay(paidAt || new Date().toISOString()));
+        let best = -1;
+        for (let k = 0; k < priorPays.length; k++) {
+          const g = priorPays[k];
+          if (usedPrior.has(k) || g.resident_id !== resident.id || Math.abs(g.amount - amount) >= 0.5) continue;
+          const diff = dayNum(g.day) - d;
+          if (diff < -3 || diff > 20) continue;
+          if (best < 0 || Math.abs(diff) < Math.abs(dayNum(priorPays[best].day) - d)) best = k;
+        }
+        if (best >= 0) {
+          usedPrior.add(best);
+          duplicate = true;
+          priorDup = true;
+          priorNote = `Аль хэдийн бүртгэгдсэн (${priorPays[best].label}, ${priorPays[best].day}) — дахин оруулахгүй`;
+        }
+      }
 
       // Шалтгаан — даргад ойлгомжтой, товч. Гүйлгээний код (QPAY…, SX…) нь тоот биш.
       const rowCode = codeIn(`${code} ${memo}`);
@@ -530,6 +585,7 @@ export default function AdminEBilling() {
       const memoHasDigits = /\d/.test(memo.replace(/\b(?:SX|XB)\d{6,}\b|QPAY\s*\d{9,}/gi, ''));
       let reason = '';
       if (fileDuplicate) reason = 'Энэ файлд давхар орсон гүйлгээ (ижил гүйлгээний дугаартай)';
+      else if (priorDup) reason = priorNote;
       else if (duplicate) reason = 'Өмнө бүртгэгдсэн — дахин оруулахгүй';
       else if (rowErrors[rowNo]) reason = rowErrors[rowNo];
       else if (!resident) {
@@ -563,6 +619,7 @@ export default function AdminEBilling() {
         resident, matchedBy, candidates, duplicate, reason, bankCode: rowCode,
         // Зогсоол, түрээс гэх мэт утгатай бол автоматаар санал болгоно; дарга сольж/болиулж болно
         incomeCat: resident ? null : (otherInc[rowNo] !== undefined ? (otherInc[rowNo] || null) : guessIncomeCategory(memo)),
+        priorDup,
       });
     }
     return out;
@@ -610,43 +667,43 @@ export default function AdminEBilling() {
     setApplying(true);
     setError('');
 
-    const toRecord = (p: ParsedRow) => ({
-      resident_id: p.resident!.id,
-      amount: p.amount,
-      description: p.memo || (p.matchedBy === 'manual' ? `Банкны хуулга (гараар: ${fixes[p.rowNo] || 'сонгосон'})` : 'Банкны и-биллинг'),
-      paid_at: p.paidAt || new Date().toISOString(),
-      external_ref: p.externalRef,
-      source: 'ebilling',
-    });
-
-    // Эхлээд бүгдийг нэг дор; алдаа гарвал мөр мөрөөр нь оруулж, болохгүй мөрийг л алгасна —
-    // нэг муу мөрөөс болж бүх хуулга орохгүй байх ёсгүй.
+    // Сервер нээлттэй нэхэмжлэхүүдийг ХУУЧНААС нь хаана (өмнө нь payments-д шууд нэмж, нэхэмжлэх
+    // «төлөөгүй» хэвээр үлддэг байв). Өрийг ч сервер хасна. Vercel-ийн хугацаанд багтаахаар хэсэглэнэ.
     const ok: ParsedRow[] = [];
     const errs: Record<number, string> = {};
-    const { error: batchErr } = matched.length ? await adminFrom('payments').insert(matched.map(toRecord)) : { error: null };
-    if (!batchErr) ok.push(...matched);
-    else {
-      for (const p of matched) {
-        const { error } = await adminFrom('payments').insert(toRecord(p));
-        if (!error) { ok.push(p); continue; }
-        errs[p.rowNo] = /duplicate|unique|23505/i.test(error)
-          ? 'Өмнө бүртгэгдсэн (давхардал) — дахин оруулахгүй'
-          : `Бүртгэхэд алдаа гарлаа: ${error.slice(0, 120)}`;
-      }
-    }
-
-    // Айл бүрийн өрийг нийлбэрээр нь нэг удаа хасна — зөвхөн бүртгэгдсэн мөрөөр
-    const byResident = new Map<number, number>();
-    for (const p of ok) {
-      byResident.set(p.resident!.id, (byResident.get(p.resident!.id) || 0) + p.amount);
-    }
+    const residentsHit = new Set<number>();
     let debtFailed = 0;
-    for (const [id, total] of byResident) {
-      const r = residents.find(x => x.id === id);
-      if (!r) continue;
-      const { error } = await adminFrom('residents')
-        .update({ debt: Math.max(0, Number(r.debt) - total) }).eq('id', id);
-      if (error) debtFailed++;
+    const CHUNK = 15;
+    for (let i = 0; i < matched.length; i += CHUNK) {
+      const chunk = matched.slice(i, i + CHUNK);
+      try {
+        const res = await fetch('/api/admin/payments/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rows: chunk.map(p => ({
+              key: p.rowNo, resident_id: p.resident!.id, amount: p.amount, paid_at: p.paidAt,
+              external_ref: p.externalRef,
+              description: p.memo || (p.matchedBy === 'manual' ? `Банкны хуулга (гараар: ${fixes[p.rowNo] || 'сонгосон'})` : 'Банкны и-биллинг'),
+            })),
+          }),
+        });
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok || !Array.isArray(j.results)) {
+          for (const p of chunk) errs[p.rowNo] = `Бүртгэхэд алдаа: ${j.error || res.status}`;
+          continue;
+        }
+        debtFailed += Number(j.debtFailed) || 0;
+        const byKey = new Map<number, { ok: boolean; error?: string }>(
+          (j.results as { key: number; ok: boolean; error?: string }[]).map(r => [r.key, r]));
+        for (const p of chunk) {
+          const r = byKey.get(p.rowNo);
+          if (r?.ok) { ok.push(p); residentsHit.add(p.resident!.id); }
+          else errs[p.rowNo] = r?.error || 'Бүртгэгдсэнгүй';
+        }
+      } catch {
+        for (const p of chunk) errs[p.rowNo] = 'Сүлжээний алдаа — дахин оролдоно уу';
+      }
     }
 
     // Банкны кодыг айлд нь хадгална (кодгүй эсвэл тоотоор түр бөглөсөн бол) — дараагийн хуулгад шууд
@@ -693,7 +750,7 @@ export default function AdminEBilling() {
     setRowErrors(errs);
     setApplying(false);
     setResult(
-      `✅ ${ok.length} гүйлгээ бүртгэгдэж, ${byResident.size} айлын өр шинэчлэгдлээ (${okTotal.toLocaleString()}₮).` +
+      `✅ ${ok.length} гүйлгээ бүртгэгдэж, ${residentsHit.size} айлын өр, нэхэмжлэх шинэчлэгдлээ (${okTotal.toLocaleString()}₮).` +
       (learn.size ? ` ${learn.size} айлд банкны код хадгалагдлаа.` : '') +
       (incOk ? ` ${incOk} гүйлгээ бусад орлогод (зогсоол, түрээс…) орлоо.` : '') +
       (left ? ` ⚠️ ${left} мөр бүртгэгдсэнгүй — доорх «Асуудалтай» мөрүүдийн шалтгааныг харж, ард нь засаад дахин бүртгэнэ үү.` : '') +
@@ -939,7 +996,16 @@ export default function AdminEBilling() {
                             <td className="px-3 py-2 text-right font-medium whitespace-nowrap">{p.amount.toLocaleString()}₮</td>
                             <td className="px-3 py-2">
                               {p.duplicate ? (
-                                <span className="text-xs">{p.reason}</span>
+                                <div className="space-y-1">
+                                  <span className="text-xs">{p.reason}</span>
+                                  {p.priorDup && (
+                                    <button onClick={() => setForceNew(s => new Set(s).add(p.rowNo))}
+                                      className="block text-[11px] text-blue-600 hover:underline"
+                                      title="Айл нэг сард хоёр удаа төлсөн гэх мэт — энэ гүйлгээ өөр мөнгө бол">
+                                      Энэ өөр төлбөр — бүртгэх
+                                    </button>
+                                  )}
+                                </div>
                               ) : (
                                 <div className="space-y-1">
                                   {p.resident && (
@@ -956,6 +1022,11 @@ export default function AdminEBilling() {
                                           title="Өөр банк / сувгаар шилжүүлсэн — гүйлгээний утган дахь байр, тоотоор таньсан">шилжүүлэг · утгаас</span>
                                       )}
                                       {p.matchedBy === 'manual' && <span className="ml-1 text-[10px] text-purple-600">гараар</span>}
+                                      {forceNew.has(p.rowNo) && (
+                                        <button onClick={() => setForceNew(s => { const n = new Set(s); n.delete(p.rowNo); return n; })}
+                                          className="ml-1 text-[10px] text-gray-400 hover:text-red-500"
+                                          title="Өмнө бүртгэгдсэн төлбөрийн давхардал гэж үзэх">↩ давхардал</button>
+                                      )}
                                       {!showEditor && (
                                         <button onClick={() => setEditing(s => new Set(s).add(p.rowNo))}
                                           className="ml-2 text-[11px] text-gray-400 hover:text-blue-600">✎ засах</button>
