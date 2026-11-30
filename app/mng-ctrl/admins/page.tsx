@@ -178,12 +178,12 @@ export default function AdminAccountsPage() {
 
       {/* Create form */}
       {showForm && (
-        <div className="bg-white border rounded-xl p-4 mb-6">
+        <div className="bg-white text-gray-900 border rounded-xl p-4 mb-6">
           <h3 className="font-semibold text-sm mb-3">Шинэ админ хэрэглэгч</h3>
           <div className="grid grid-cols-2 gap-3">
             <input placeholder="Нэвтрэх нэр" value={username}
               onChange={e => setUsername(e.target.value)} className="border rounded-lg px-3 py-2 text-sm" />
-            <input placeholder="Нууц үг" type="password" value={password}
+            <input placeholder="Нууц үг" type="text" autoComplete="off" value={password}
               onChange={e => setPassword(e.target.value)} className="border rounded-lg px-3 py-2 text-sm" />
             <input placeholder="Харуулах нэр" value={displayName}
               onChange={e => setDisplayName(e.target.value)} className="border rounded-lg px-3 py-2 text-sm" />
@@ -217,7 +217,7 @@ export default function AdminAccountsPage() {
         {users.map(u => {
           const rl = roleLabels[u.role] || roleLabels.admin;
           return (
-            <div key={u.id} className={`bg-white border rounded-xl p-4 ${u.status === 'disabled' ? 'opacity-50' : ''}`}>
+            <div key={u.id} className={`bg-white text-gray-900 border rounded-xl p-4 ${u.status === 'disabled' ? 'opacity-50' : ''}`}>
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-3">
                   <div className="w-10 h-10 bg-gray-100 rounded-full flex items-center justify-center text-lg font-bold text-gray-500">
@@ -264,7 +264,7 @@ export default function AdminAccountsPage() {
         const done = !!resetMsg?.ok;
         return (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={closeReset}>
-          <div className="bg-white rounded-xl p-6 max-w-sm w-full mx-4" onClick={e => e.stopPropagation()}>
+          <div className="bg-white text-gray-900 rounded-xl p-6 max-w-sm w-full mx-4" onClick={e => e.stopPropagation()}>
             <h3 className="font-bold text-lg mb-1">Нууц үг шинэчлэх</h3>
             {target && <p className="text-xs text-gray-500 mb-4">Нэвтрэх нэр: <span className="font-mono font-semibold text-gray-800">{target.username}</span></p>}
             <div className="flex gap-2 mb-2">
