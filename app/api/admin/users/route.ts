@@ -106,6 +106,11 @@ export async function PATCH(request: Request) {
   if (display_name) updates.display_name = display_name;
   if (sokh_id !== undefined) updates.sokh_id = sokh_id || null;
 
+  if (password !== undefined && password !== null && password !== '') {
+    if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+      return NextResponse.json({ error: 'Нууц үг 8-128 тэмдэгт байна' }, { status: 400 });
+    }
+  }
   const passwordChanged = !!password;
   if (password) updates.password_hash = await bcrypt.hash(password, 12);
 

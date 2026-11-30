@@ -34,6 +34,8 @@ export default function AdminAccountsPage() {
   const [error, setError] = useState('');
   const [resetId, setResetId] = useState<number | null>(null);
   const [resetPass, setResetPass] = useState('');
+  const [resetMsg, setResetMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [resetSaving, setResetSaving] = useState(false);
 
   // Form
   const [username, setUsername] = useState('');
@@ -92,17 +94,42 @@ export default function AdminAccountsPage() {
     await fetchData();
   };
 
-  const doResetPassword = async () => {
-    if (!resetId || !resetPass) return;
-    await fetch('/api/admin/users', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: resetId, password: resetPass }),
-    });
-    setResetId(null);
-    setResetPass('');
-    alert('Нууц үг шинэчлэгдлээ');
+  const genPassword = () => {
+    // Төөрөгдүүлэх тэмдэгтгүй (0/O, 1/l/I) — утсаар хэлж өгөхөд амар
+    const abc = 'abcdefghjkmnpqrstuvwxyz23456789';
+    const buf = new Uint32Array(10);
+    crypto.getRandomValues(buf);
+    setResetPass(Array.from(buf, n => abc[n % abc.length]).join(''));
+    setResetMsg(null);
   };
+
+  const doResetPassword = async () => {
+    const pass = resetPass.trim();
+    if (!resetId || !pass) return;
+    if (pass.length < 8) { setResetMsg({ ok: false, text: 'Нууц үг хамгийн багадаа 8 тэмдэгт' }); return; }
+    setResetSaving(true);
+    setResetMsg(null);
+    try {
+      const res = await fetch('/api/admin/users', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: resetId, password: pass }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || !j.success) {
+        setResetMsg({ ok: false, text: j.error || `Хадгалж чадсангүй (${res.status})` });
+        return;
+      }
+      setResetPass(pass);
+      setResetMsg({ ok: true, text: 'Хадгалагдлаа. Доорх нууц үгийг хуулж админд өгнө үү.' });
+    } catch {
+      setResetMsg({ ok: false, text: 'Сүлжээний алдаа — дахин оролдоно уу' });
+    } finally {
+      setResetSaving(false);
+    }
+  };
+
+  const closeReset = () => { setResetId(null); setResetPass(''); setResetMsg(null); };
 
   const deleteUser = async (id: number) => {
     if (!confirm('Устгах уу? Энэ үйлдлийг буцаах боломжгүй.')) return;
@@ -214,7 +241,7 @@ export default function AdminAccountsPage() {
                     className={`text-xs px-3 py-1 rounded-lg ${u.status === 'active' ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'}`}>
                     {u.status === 'active' ? 'Идэвхтэй' : 'Идэвхжүүлэх'}
                   </button>
-                  <button onClick={() => { setResetId(u.id); setResetPass(''); }}
+                  <button onClick={() => { setResetId(u.id); setResetPass(''); setResetMsg(null); }}
                     className="text-xs px-3 py-1 rounded-lg bg-blue-100 text-blue-700">
                     Нууц үг
                   </button>
@@ -232,21 +259,42 @@ export default function AdminAccountsPage() {
       </div>
 
       {/* Password reset modal */}
-      {resetId && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={() => setResetId(null)}>
+      {resetId && (() => {
+        const target = users.find(x => x.id === resetId);
+        const done = !!resetMsg?.ok;
+        return (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={closeReset}>
           <div className="bg-white rounded-xl p-6 max-w-sm w-full mx-4" onClick={e => e.stopPropagation()}>
-            <h3 className="font-bold text-lg mb-4">Нууц үг шинэчлэх</h3>
-            <input type="password" placeholder="Шинэ нууц үг" value={resetPass}
-              onChange={e => setResetPass(e.target.value)}
-              className="w-full border rounded-lg px-3 py-2 text-sm mb-4" autoFocus />
+            <h3 className="font-bold text-lg mb-1">Нууц үг шинэчлэх</h3>
+            {target && <p className="text-xs text-gray-500 mb-4">Нэвтрэх нэр: <span className="font-mono font-semibold text-gray-800">{target.username}</span></p>}
+            <div className="flex gap-2 mb-2">
+              <input type="text" placeholder="Шинэ нууц үг (8+ тэмдэгт)" value={resetPass}
+                onChange={e => { setResetPass(e.target.value); setResetMsg(null); }}
+                readOnly={done} autoComplete="off" spellCheck={false}
+                className="flex-1 border rounded-lg px-3 py-2 text-sm font-mono" autoFocus />
+              {done ? (
+                <button onClick={() => navigator.clipboard?.writeText(resetPass)}
+                  className="px-3 py-2 border rounded-lg text-xs whitespace-nowrap">📋 Хуулах</button>
+              ) : (
+                <button onClick={genPassword}
+                  className="px-3 py-2 border rounded-lg text-xs whitespace-nowrap">🎲 Үүсгэх</button>
+              )}
+            </div>
+            {resetMsg && (
+              <p className={`text-xs mb-3 ${resetMsg.ok ? 'text-green-700' : 'text-red-600'}`}>{resetMsg.text}</p>
+            )}
+            <p className="text-[11px] text-gray-400 mb-4">Хадгалмагц тухайн админы бүх нэвтрэлт гарна. Шинэ нууц үгээр дахин нэвтэрнэ.</p>
             <div className="flex gap-2">
-              <button onClick={() => setResetId(null)} className="flex-1 py-2 border rounded-lg text-sm">Цуцлах</button>
-              <button onClick={doResetPassword} disabled={!resetPass}
-                className="flex-1 py-2 bg-blue-600 text-white rounded-lg text-sm disabled:opacity-50">Хадгалах</button>
+              <button onClick={closeReset} className="flex-1 py-2 border rounded-lg text-sm">{done ? 'Хаах' : 'Цуцлах'}</button>
+              {!done && (
+                <button onClick={doResetPassword} disabled={!resetPass.trim() || resetSaving}
+                  className="flex-1 py-2 bg-blue-600 text-white rounded-lg text-sm disabled:opacity-50">{resetSaving ? 'Хадгалж байна…' : 'Хадгалах'}</button>
+              )}
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }
