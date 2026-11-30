@@ -10,11 +10,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { useAuth } from '@/app/lib/auth-context';
-import { EXPENSE_CATEGORIES } from '@/app/lib/finance/expense-categories';
+import { EXPENSE_CATEGORIES, INCOME_CATEGORIES } from '@/app/lib/finance/expense-categories';
 
 const CAT: Record<string, { label: string; icon: string; color: string }> = {
   ...Object.fromEntries(EXPENSE_CATEGORIES.map((c) => [c.value, { label: c.label, icon: c.icon, color: c.color }])),
-  parking_income: { label: 'Зогсоолын орлого', icon: '🚗', color: '#10B981' },
+  ...Object.fromEntries(INCOME_CATEGORIES.map((c) => [c.value, { label: c.label, icon: c.icon, color: c.color }])),
 };
 const cat = (c: string) => CAT[c] || CAT.other;
 const MONTHS = ['1-р сар', '2-р сар', '3-р сар', '4-р сар', '5-р сар', '6-р сар', '7-р сар', '8-р сар', '9-р сар', '10-р сар', '11-р сар', '12-р сар'];

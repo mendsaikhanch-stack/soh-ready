@@ -8,6 +8,9 @@ import Field from '@/app/components/Field';
 import { UNIT_SCHEMES, resolveUnitReference, type UnitScheme } from '@/app/lib/bank-sms/unit-address';
 import { num, parseDate, HEADER_SCAN_ROWS, localDay } from '@/app/lib/finance/statement-parse';
 import ExpenseImport from './ExpenseImport';
+import { INCOME_CATEGORIES, guessIncomeCategory } from '@/app/lib/finance/expense-categories';
+
+const getIncomeLabel = (c: string) => INCOME_CATEGORIES.find(x => x.value === c)?.label || 'Бусад орлого';
 
 /** Банкны гүйлгээний код: SX1234567, XB0012345, QPAY 200000786215243 */
 const txnCodes = (text: string): string[] =>
@@ -43,6 +46,8 @@ interface ParsedRow {
   reason: string;
   /** Гүйлгээнд байсан Төрийн банкны 16 оронт хэрэглэгчийн код — бүртгэхэд айлд нь хадгална */
   bankCode: string | null;
+  /** Айлтай тулгагдаагүй орлогыг СӨХ-ийн бусад орлого (зогсоол, түрээс…) гэж бүртгэх ангилал */
+  incomeCat: string | null;
 }
 
 type ColumnKey = 'code' | 'amount' | 'date' | 'memo' | 'payer' | 'ref';
@@ -119,6 +124,8 @@ export default function AdminEBilling() {
   // Бүртгэх үед сервер татгалзсан мөр → шалтгаан
   const [rowErrors, setRowErrors] = useState<Record<number, string>>({});
   const [view, setView] = useState<'all' | 'problem'>('all');
+  // rowNo → бусад орлогын ангилал ('' = айлын төлбөр, бусад орлого биш)
+  const [otherInc, setOtherInc] = useState<Record<number, string>>({});
   // Тоотын схемтэй СӨХ (ICTown): гүйлгээний утгыг банкны SMS-тэй ижил дүрмээр уншина
   const [scheme, setScheme] = useState<UnitScheme | null>(null);
   const [applying, setApplying] = useState(false);
@@ -171,6 +178,10 @@ export default function AdminEBilling() {
         }
         if (page.length < 1000) break;
       }
+      // Бусад орлого болгож бүртгэсэн мөрүүд (budget_items) — дахин оруулахгүй
+      const { data: incRefs } = await adminFrom('budget_items').select('external_ref')
+        .eq('type', 'income').not('external_ref', 'is', null);
+      for (const r of (incRefs as unknown as { external_ref: string }[]) || []) refs.add(r.external_ref);
       setExistingRefs(refs);
       setExistingCodes(codes);
     }
@@ -279,6 +290,7 @@ export default function AdminEBilling() {
       setFixes({});
       setEditing(new Set());
       setRowErrors({});
+      setOtherInc({});
       setView('all');
       setHeaderRow(bestRow);
       setMapping(guessMapping(rows[bestRow]));
@@ -549,16 +561,20 @@ export default function AdminEBilling() {
       out.push({
         rowNo, code, amount, paidAt, memo, payer, externalRef,
         resident, matchedBy, candidates, duplicate, reason, bankCode: rowCode,
+        // Зогсоол, түрээс гэх мэт утгатай бол автоматаар санал болгоно; дарга сольж/болиулж болно
+        incomeCat: resident ? null : (otherInc[rowNo] !== undefined ? (otherInc[rowNo] || null) : guessIncomeCategory(memo)),
       });
     }
     return out;
   })();
 
   const matched = parsed.filter(p => p.resident && !p.duplicate);
-  const unmatched = parsed.filter(p => !p.resident && !p.duplicate);
+  // Бусад орлого (зогсоол, түрээс…) — айлд биш, СӨХ-ийн орлогод (budget_items type='income')
+  const otherIncomeRows = parsed.filter(p => !p.resident && !p.duplicate && p.incomeCat);
+  const unmatched = parsed.filter(p => !p.resident && !p.duplicate && !p.incomeCat);
   const duplicates = parsed.filter(p => p.duplicate);
   const matchedTotal = matched.reduce((s, p) => s + p.amount, 0);
-  const problemRows = parsed.filter(p => !p.duplicate && (!p.resident || rowErrors[p.rowNo]));
+  const problemRows = parsed.filter(p => !p.duplicate && ((!p.resident && !p.incomeCat) || rowErrors[p.rowNo]));
 
   const setFix = (rowNo: number, text: string) => {
     setFixes(s => ({ ...s, [rowNo]: text }));
@@ -582,9 +598,11 @@ export default function AdminEBilling() {
   };
 
   const applyImport = async () => {
-    if (!matched.length) return;
+    if (!matched.length && !otherIncomeRows.length) return;
+    const otherTotal = otherIncomeRows.reduce((s, p) => s + p.amount, 0);
     if (!confirm(
-      `${matched.length} гүйлгээ, нийт ${matchedTotal.toLocaleString()}₮ бүртгэгдэнэ.\n` +
+      `${matched.length} гүйлгээ, нийт ${matchedTotal.toLocaleString()}₮ айлуудад бүртгэгдэнэ.\n` +
+      (otherIncomeRows.length ? `${otherIncomeRows.length} гүйлгээ (${otherTotal.toLocaleString()}₮) СӨХ-ийн бусад орлогод (зогсоол, түрээс…) орно.\n` : '') +
       (unmatched.length ? `${unmatched.length} мөр айл нь тодорхойгүй тул алгасна (засаад дараа нь оруулж болно).\n` : '') +
       `\nТухайн айлуудын өр энэ дүнгээр хасагдана. Үргэлжлүүлэх үү?`
     )) return;
@@ -605,7 +623,7 @@ export default function AdminEBilling() {
     // нэг муу мөрөөс болж бүх хуулга орохгүй байх ёсгүй.
     const ok: ParsedRow[] = [];
     const errs: Record<number, string> = {};
-    const { error: batchErr } = await adminFrom('payments').insert(matched.map(toRecord));
+    const { error: batchErr } = matched.length ? await adminFrom('payments').insert(matched.map(toRecord)) : { error: null };
     if (!batchErr) ok.push(...matched);
     else {
       for (const p of matched) {
@@ -646,6 +664,30 @@ export default function AdminEBilling() {
       await adminFrom('residents').update({ bank_customer_code: c }).eq('id', id);
     }
 
+    // Бусад орлого → budget_items (type='income'). external_ref нь төлбөрийнхтэй ижил хэлбэр тул
+    // дахин оруулахад «өмнө бүртгэгдсэн» гэж танигдана.
+    let incOk = 0;
+    if (otherIncomeRows.length) {
+      const sokhId = await getAdminSokhId();
+      const recI = (p: ParsedRow) => {
+        const day = localDay(p.paidAt || new Date().toISOString());
+        const [y, m] = day.split('-').map(Number);
+        return {
+          sokh_id: sokhId, type: 'income', category: p.incomeCat,
+          name: (p.memo || getIncomeLabel(p.incomeCat!)).slice(0, 200), description: p.memo || null,
+          amount: p.amount, year: y, month: m, paid_on: day,
+          external_ref: p.externalRef, source: 'bank_statement', counterparty: p.payer || null,
+        };
+      };
+      const { error: iErr } = await adminFrom('budget_items').insert(otherIncomeRows.map(recI));
+      if (!iErr) incOk = otherIncomeRows.length;
+      else for (const p of otherIncomeRows) {
+        const { error } = await adminFrom('budget_items').insert(recI(p));
+        if (!error) incOk++;
+        else errs[p.rowNo] = /duplicate|unique|23505/i.test(error) ? 'Өмнө бүртгэгдсэн (давхардал)' : `Бусад орлого бүртгэхэд алдаа: ${error.slice(0, 100)}`;
+      }
+    }
+
     const okTotal = ok.reduce((s, p) => s + p.amount, 0);
     const left = unmatched.length + Object.keys(errs).length;
     setRowErrors(errs);
@@ -653,11 +695,13 @@ export default function AdminEBilling() {
     setResult(
       `✅ ${ok.length} гүйлгээ бүртгэгдэж, ${byResident.size} айлын өр шинэчлэгдлээ (${okTotal.toLocaleString()}₮).` +
       (learn.size ? ` ${learn.size} айлд банкны код хадгалагдлаа.` : '') +
+      (incOk ? ` ${incOk} гүйлгээ бусад орлогод (зогсоол, түрээс…) орлоо.` : '') +
       (left ? ` ⚠️ ${left} мөр бүртгэгдсэнгүй — доорх «Асуудалтай» мөрүүдийн шалтгааныг харж, ард нь засаад дахин бүртгэнэ үү.` : '') +
       (debtFailed ? ` ⚠️ ${debtFailed} айлын өр шинэчлэгдсэнгүй — Оршин суугчид хэсгээс шалгана уу.` : '')
     );
+    // Хуулгыг дэлгэцээс АРИЛГАХГҮЙ — доор нь зарлагын хэсэг байгаа. (Өмнө нь асуудалгүй бол
+    // setRawRows([]) хийж, дарга зарлагаа оруулж чадахгүй үлддэг байв.) Орсон мөрүүд «өмнө оруулсан» болно.
     if (left) setView('problem');
-    else setRawRows([]);
     await load();
   };
 
@@ -826,6 +870,13 @@ export default function AdminEBilling() {
                       {matched.some(p => p.matchedBy === 'manual') && <> · гараар <b>{matched.filter(p => p.matchedBy === 'manual').length}</b></>}
                     </p>
                   </div>
+                  {otherIncomeRows.length > 0 && (
+                    <div>
+                      <p className="text-xs text-gray-500">Бусад орлого</p>
+                      <p className="text-xl font-bold text-green-700">{otherIncomeRows.length}</p>
+                      <p className="text-[11px] text-gray-400">{otherIncomeRows.reduce((s, p) => s + p.amount, 0).toLocaleString()}₮ · зогсоол, түрээс…</p>
+                    </div>
+                  )}
                   <div>
                     <p className="text-xs text-gray-500">Асуудалтай</p>
                     <p className="text-xl font-bold text-amber-600">{problemRows.length}</p>
@@ -876,9 +927,10 @@ export default function AdminEBilling() {
                         const err = rowErrors[p.rowNo];
                         const hasFix = fixes[p.rowNo] !== undefined;
                         const showEditor = !p.duplicate && (!p.resident || !!err || hasFix || editing.has(p.rowNo));
-                        const bad = !p.duplicate && (!p.resident || !!err);
+                        const asIncome = !p.duplicate && !p.resident && !!p.incomeCat && !err;
+                        const bad = !p.duplicate && ((!p.resident && !p.incomeCat) || !!err);
                         return (
-                          <tr key={p.rowNo} className={`border-t align-top ${p.duplicate ? 'bg-gray-50 text-gray-400' : bad ? 'bg-amber-50' : ''}`}>
+                          <tr key={p.rowNo} className={`border-t align-top ${p.duplicate ? 'bg-gray-50 text-gray-400' : asIncome ? 'bg-green-50' : bad ? 'bg-amber-50' : ''}`}>
                             <td className="px-3 py-2 text-xs text-gray-400">{p.rowNo}</td>
                             <td className="px-3 py-2 text-xs text-gray-500 whitespace-nowrap">{p.paidAt ? localDay(p.paidAt) : '-'}</td>
                             <td className="px-3 py-2">{p.code || '-'}</td>
@@ -914,8 +966,18 @@ export default function AdminEBilling() {
                                       )}
                                     </div>
                                   )}
-                                  {p.reason && <p className={`text-xs ${err ? 'text-red-600' : 'text-amber-800'}`}>⚠ {p.reason}</p>}
-                                  {showEditor && (
+                                  {asIncome ? (
+                                    <p className="text-xs text-green-800">💵 СӨХ-ийн бусад орлогод бүртгэнэ — айлын төлбөр биш</p>
+                                  ) : p.reason && <p className={`text-xs ${err ? 'text-red-600' : 'text-amber-800'}`}>⚠ {p.reason}</p>}
+                                  {!p.resident && !err && (
+                                    <select value={p.incomeCat || ''} onChange={e => setOtherInc(s => ({ ...s, [p.rowNo]: e.target.value }))}
+                                      className={`text-xs border rounded px-1 py-0.5 bg-white max-w-[16rem] ${p.incomeCat ? 'border-green-400' : 'border-gray-300'}`}
+                                      title="Айлын төлбөр биш бол СӨХ-ийн бусад орлого болгож бүртгэнэ">
+                                      <option value="">— айлын төлбөр (тоот бичих) —</option>
+                                      {INCOME_CATEGORIES.map(c => <option key={c.value} value={c.value}>{c.icon} {c.label}</option>)}
+                                    </select>
+                                  )}
+                                  {showEditor && !asIncome && (
                                     <div className="flex items-center gap-1">
                                       <input
                                         value={fixes[p.rowNo] ?? ''}
@@ -959,10 +1021,10 @@ export default function AdminEBilling() {
                   <button onClick={() => setRawRows([])} className="px-4 py-2 border rounded-lg text-sm">Цуцлах</button>
                   <button
                     onClick={applyImport}
-                    disabled={applying || matched.length === 0}
+                    disabled={applying || (matched.length === 0 && otherIncomeRows.length === 0)}
                     className="px-5 py-2.5 bg-green-600 text-white rounded-lg text-sm font-medium disabled:opacity-50"
                   >
-                    {applying ? 'Бүртгэж байна...' : `${matched.length} гүйлгээг бүртгэх`}
+                    {applying ? 'Бүртгэж байна...' : `${matched.length + otherIncomeRows.length} гүйлгээг бүртгэх`}
                   </button>
                 </div>
               </div>
