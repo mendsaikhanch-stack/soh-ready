@@ -50,6 +50,12 @@ interface ParsedRow {
   incomeCat: string | null;
   /** «Би шилжүүлсэн» мэдэгдэл / гараар аль хэдийн бүртгэгдсэн төлбөртэй таарсан (давхар оруулахгүй) */
   priorDup: boolean;
+  /** Мөрийн дугаар (харуулах) — хуваасан хэсэг бол «12.3» */
+  label: string;
+  /** ПОС-ын нэгтгэл / олон айлын нийлбэр гүйлгээг айл тус бүрийн мөр болгосон хэсэг */
+  split: { srcRow: number; part: number; n: number; total: number; sum: number; isPos: boolean } | null;
+  /** Хуваагаагүй ПОС-ын нэгтгэл мөр */
+  isPos: boolean;
 }
 
 /** Хуулгын банкны кодгүйгээр өмнө бүртгэгдсэн төлбөр («Би шилжүүлсэн», гараар) — нэг мэдэгдэл = нэг бүлэг */
@@ -136,6 +142,10 @@ export default function AdminEBilling() {
   const [priorPays, setPriorPays] = useState<PriorPay[]>([]);
   /** «Энэ өөр төлбөр» — мэдэгдэлтэй таарсан ч дарга бүртгэхийг сонгосон мөрүүд */
   const [forceNew, setForceNew] = useState<Set<number>>(new Set());
+  /** Нэг гүйлгээг хэдэн айлд хуваах (эх мөрийн дугаар → тоо). 1 = хуваахгүй */
+  const [splitN, setSplitN] = useState<Record<number, number>>({});
+  /** Хуваасан хэсгийн дүнг дарга зассан бол (хэсгийн түлхүүр → дүн) */
+  const [partAmt, setPartAmt] = useState<Record<number, string>>({});
   // Тоотын схемтэй СӨХ (ICTown): гүйлгээний утгыг банкны SMS-тэй ижил дүрмээр уншина
   const [scheme, setScheme] = useState<UnitScheme | null>(null);
   const [applying, setApplying] = useState(false);
@@ -193,7 +203,10 @@ export default function AdminEBilling() {
           if (p.external_ref) {
             refs.add(p.external_ref);
             // Олон нэхэмжлэхэд хуваагдсан мөр «ref|2» — эх гүйлгээг «өмнө орсон» гэж танина
-            refs.add(p.external_ref.replace(/\|\d+$/, ''));
+            const base = p.external_ref.replace(/\|\d+$/, '');
+            refs.add(base);
+            // ПОС хуваалт «ref~3» — энэ гүйлгээг хэсэгчлэн оруулсан гэдгийг тэмдэглэнэ
+            if (/~\d+$/.test(base)) refs.add(`split:${base.replace(/~\d+$/, '')}`);
           }
           const cs = txnCodes(`${p.external_ref || ''} ${p.description || ''}`);
           for (const c of cs) codes.add(c);
@@ -324,6 +337,8 @@ export default function AdminEBilling() {
       setRowErrors({});
       setOtherInc({});
       setForceNew(new Set());
+      setSplitN({});
+      setPartAmt({});
       setView('all');
       setHeaderRow(bestRow);
       setMapping(guessMapping(rows[bestRow]));
@@ -486,11 +501,60 @@ export default function AdminEBilling() {
     const out: ParsedRow[] = [];
     const seenRefs = new Map<string, number>();
     const usedPrior = new Set<number>();
+
+    // ПОС-ын нэгтгэл («… СЕТТЛЕМЕНТ ХААВ» 275,000₮ = 5 айлын карт) нэг мөрөөр ирдэг тул айл бүрд
+    // тоот бичих боломжгүй байв. Ердийн сарын хураамжаар (55,000) хуваагдвал автоматаар 5 мөр болгоно;
+    // дарга айлын тоо, хэсгийн дүнг өөрчилж болно. Хэсэг бүр өөрийн тоот, түлхүүртэй (ref~k).
+    // Ердийн сарын дүн: нэхэмжлэхийн хамгийн түгээмэл дүн (ICTown 55,000 — айлд monthly_fee бичигдээгүй),
+    // нэхэмжлэхгүй бол айлын / СӨХ-ийн тариф.
+    const feeCount = new Map<number, number>();
+    for (const x of invRows) { const f = Number(x.amount) || 0; if (f > 0) feeCount.set(f, (feeCount.get(f) || 0) + 1); }
+    if (!feeCount.size) for (const r of residents) {
+      const f = Number(r.monthly_fee ?? orgFee) || 0;
+      if (f > 0) feeCount.set(f, (feeCount.get(f) || 0) + 1);
+    }
+    const typicalFee = [...feeCount.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || 0;
+    const POS_RE = /сеттлемент\s*хаав|settlement/i;
+    const partKey = (row: number, k: number) => -(row * 1000 + k);
+    type Virt = { i: number; rowNo: number; label: string; amount: number; split: ParsedRow['split'] };
+    const virt: Virt[] = [];
     for (let i = headerRow + 1; i < rawRows.length; i++) {
       const row = rawRows[i];
-      const amount = num(row[mapping.amount]);
-      if (amount <= 0) continue;
-      const rowNo = i + 1;
+      const total = num(row[mapping.amount]);
+      if (total <= 0) continue;
+      const src = i + 1;
+      const memo0 = mapping.memo >= 0 ? String(row[mapping.memo] ?? '') : '';
+      const isPos = POS_RE.test(memo0);
+      const auto = isPos && typicalFee > 0 && total % typicalFee === 0 && total / typicalFee >= 2 && total / typicalFee <= 40
+        ? total / typicalFee : 1;
+      const n = Math.max(1, Math.min(40, splitN[src] ?? auto));
+      if (n === 1) { virt.push({ i, rowNo: src, label: String(src), amount: total, split: null }); continue; }
+      const even = total % n === 0 ? total / n : Math.floor(total / n);
+      const amts = Array.from({ length: n }, (_, k) => {
+        const set = partAmt[partKey(src, k + 1)];
+        if (set !== undefined) return num(set);
+        return k === n - 1 ? total - even * (n - 1) : even;
+      });
+      const sum = amts.reduce((a, b) => a + b, 0);
+      for (let k = 1; k <= n; k++) {
+        virt.push({ i, rowNo: partKey(src, k), label: `${src}.${k}`, amount: amts[k - 1],
+          split: { srcRow: src, part: k, n, total, sum, isPos } });
+      }
+    }
+
+    for (const v of virt) {
+      const i = v.i;
+      const row = rawRows[i];
+      const amount = v.amount;
+      const rowNo = v.rowNo;
+      if (v.split && amount <= 0) {
+        out.push({
+          rowNo, label: v.label, code: '', amount, paidAt: null, memo: '', payer: '', externalRef: '',
+          resident: null, matchedBy: null, candidates: [], duplicate: false,
+          reason: 'Хэсгийн дүнг бичнэ үү', bankCode: null, incomeCat: null, priorDup: false, split: v.split, isPos: false,
+        });
+        continue;
+      }
 
       const code = mapping.code >= 0 ? String(row[mapping.code] ?? '').trim() : '';
       const memo = mapping.memo >= 0 ? String(row[mapping.memo] ?? '').trim() : '';
@@ -511,7 +575,7 @@ export default function AdminEBilling() {
         resident = h.resident;
         candidates = h.candidates;
         if (resident) matchedBy = 'manual';
-      } else {
+      } else if (!v.split) {
         // Тулгах дараалал: хэрэглэгчийн код → тоот → гүйлгээний утган дахь тоо
         const bc = matchBankCode(`${code} ${memo}`);
         if (bc?.resident) { resident = bc.resident; matchedBy = 'code'; }
@@ -550,13 +614,23 @@ export default function AdminEBilling() {
       // Нэг файлд ижил түлхүүр давтагдвал (ижил өдөр, дүн, утга — «СӨХ төлбөр» 55,000₮)
       // өмнө нь бүх файл unique алдаагаар унадаг байв. Банкны дугаартай бол жинхэнэ давхар мөр;
       // дугааргүй бол өөр гүйлгээ тул дарааллын дугаар залгана (дахин оруулахад ижилхэн гарна).
-      const seen = seenRefs.get(externalRef) || 0;
-      seenRefs.set(externalRef, seen + 1);
+      // Хуваасан хэсгүүд нэг эх мөртэй — эхний хэсэг дээр л тоолно
+      const firstOfRow = !v.split || v.split.part === 1;
+      const seen = (seenRefs.get(externalRef) || 0) - (firstOfRow ? 0 : 1);
+      if (firstOfRow) seenRefs.set(externalRef, seen + 1);
       const fileDuplicate = !!refCell && seen > 0;
       if (!refCell && seen > 0) externalRef = `${externalRef}#${seen + 1}`;
-
-      let duplicate = fileDuplicate || existingRefs.has(externalRef)
-        || txnCodes(`${refCell} ${code} ${memo}`).some(c => existingCodes.has(c));
+      const codeDup = txnCodes(`${refCell} ${code} ${memo}`).some(c => existingCodes.has(c));
+      let duplicate: boolean;
+      if (v.split) {
+        // Өмнө хэсэгчлэн оруулсан бол хэсэг бүрийг өөрийн түлхүүрээр; бүтнээр нь (гараар/скриптээр)
+        // оруулсан бол гүйлгээний кодоор бүх хэсгийг «өмнө орсон» гэнэ.
+        const base = externalRef;
+        externalRef = `${base}~${v.split.part}`;
+        duplicate = fileDuplicate || existingRefs.has(externalRef) || (codeDup && !existingRefs.has(`split:${base}`));
+      } else {
+        duplicate = fileDuplicate || existingRefs.has(externalRef) || codeDup;
+      }
 
       // Банкны кодгүйгээр аль хэдийн бүртгэгдсэн ижил айл, ижил дүн (гүйлгээнээс 3 хоног өмнө — 20 хоног хойш)
       let priorDup = false;
@@ -588,8 +662,14 @@ export default function AdminEBilling() {
       else if (priorDup) reason = priorNote;
       else if (duplicate) reason = 'Өмнө бүртгэгдсэн — дахин оруулахгүй';
       else if (rowErrors[rowNo]) reason = rowErrors[rowNo];
-      else if (!resident) {
-        if (fix) {
+      else if (v.split && Math.abs(v.split.sum - v.split.total) >= 0.5) {
+        reason = `Хэсгүүдийн нийлбэр ${v.split.sum.toLocaleString()}₮ ≠ гүйлгээний ${v.split.total.toLocaleString()}₮ — дүнгээ засна уу`;
+      } else if (!resident) {
+        if (v.split && !fix) {
+          reason = `${v.split.isPos ? 'ПОС картын' : 'Нийлбэр'} гүйлгээний ${v.split.part}/${v.split.n}-р айл — байр тоотыг бичнэ үү`;
+        } else if (!v.split && POS_RE.test(memo) && !fix) {
+          reason = 'ПОС картын нэгтгэл (хэд хэдэн айлын карт нэг дүнгээр) — «✂ айлуудад хуваах» дарна уу';
+        } else if (fix) {
           reason = candidates.length
             ? `«${fix}» тоот олон байр/блокт байна — айлаа сонгоно уу`
             : `«${fix}» гэсэн байр/тоот бүртгэлд олдсонгүй`;
@@ -618,20 +698,22 @@ export default function AdminEBilling() {
         rowNo, code, amount, paidAt, memo, payer, externalRef,
         resident, matchedBy, candidates, duplicate, reason, bankCode: rowCode,
         // Зогсоол, түрээс гэх мэт утгатай бол автоматаар санал болгоно; дарга сольж/болиулж болно
-        incomeCat: resident ? null : (otherInc[rowNo] !== undefined ? (otherInc[rowNo] || null) : guessIncomeCategory(memo)),
-        priorDup,
+        incomeCat: resident || v.split ? null : (otherInc[rowNo] !== undefined ? (otherInc[rowNo] || null) : guessIncomeCategory(memo)),
+        priorDup, label: v.label, split: v.split, isPos: !v.split && POS_RE.test(memo),
       });
     }
     return out;
   })();
 
-  const matched = parsed.filter(p => p.resident && !p.duplicate);
+  // Хуваалтын нийлбэр гүйлгээний дүнтэй тэнцэхгүй бол аль ч хэсгийг бүртгэхгүй
+  const splitBad = (p: ParsedRow) => !!p.split && Math.abs(p.split.sum - p.split.total) >= 0.5;
+  const matched = parsed.filter(p => p.resident && !p.duplicate && !splitBad(p));
   // Бусад орлого (зогсоол, түрээс…) — айлд биш, СӨХ-ийн орлогод (budget_items type='income')
   const otherIncomeRows = parsed.filter(p => !p.resident && !p.duplicate && p.incomeCat);
-  const unmatched = parsed.filter(p => !p.resident && !p.duplicate && !p.incomeCat);
+  const unmatched = parsed.filter(p => !p.duplicate && ((!p.resident && !p.incomeCat) || splitBad(p)));
   const duplicates = parsed.filter(p => p.duplicate);
   const matchedTotal = matched.reduce((s, p) => s + p.amount, 0);
-  const problemRows = parsed.filter(p => !p.duplicate && ((!p.resident && !p.incomeCat) || rowErrors[p.rowNo]));
+  const problemRows = parsed.filter(p => !p.duplicate && ((!p.resident && !p.incomeCat) || splitBad(p) || rowErrors[p.rowNo]));
 
   const setFix = (rowNo: number, text: string) => {
     setFixes(s => ({ ...s, [rowNo]: text }));
@@ -641,7 +723,7 @@ export default function AdminEBilling() {
 
   const downloadProblems = () => {
     const data = problemRows.map(p => ({
-      'Мөр': p.rowNo,
+      'Мөр': p.label,
       'Огноо': p.paidAt ? localDay(p.paidAt) : '',
       'Дүн': p.amount,
       'Код': p.code,
@@ -684,7 +766,9 @@ export default function AdminEBilling() {
             rows: chunk.map(p => ({
               key: p.rowNo, resident_id: p.resident!.id, amount: p.amount, paid_at: p.paidAt,
               external_ref: p.externalRef,
-              description: p.memo || (p.matchedBy === 'manual' ? `Банкны хуулга (гараар: ${fixes[p.rowNo] || 'сонгосон'})` : 'Банкны и-биллинг'),
+              description: p.split
+                ? `${p.memo} (${p.split.isPos ? 'ПОС' : 'хуваалт'} ${p.split.part}/${p.split.n})`
+                : p.memo || (p.matchedBy === 'manual' ? `Банкны хуулга (гараар: ${fixes[p.rowNo] || 'сонгосон'})` : 'Банкны и-биллинг'),
             })),
           }),
         });
@@ -985,15 +1069,28 @@ export default function AdminEBilling() {
                         const hasFix = fixes[p.rowNo] !== undefined;
                         const showEditor = !p.duplicate && (!p.resident || !!err || hasFix || editing.has(p.rowNo));
                         const asIncome = !p.duplicate && !p.resident && !!p.incomeCat && !err;
-                        const bad = !p.duplicate && ((!p.resident && !p.incomeCat) || !!err);
+                        const bad = !p.duplicate && ((!p.resident && !p.incomeCat) || !!err || splitBad(p));
+                        const src = p.split?.srcRow ?? p.rowNo;
                         return (
                           <tr key={p.rowNo} className={`border-t align-top ${p.duplicate ? 'bg-gray-50 text-gray-400' : asIncome ? 'bg-green-50' : bad ? 'bg-amber-50' : ''}`}>
-                            <td className="px-3 py-2 text-xs text-gray-400">{p.rowNo}</td>
+                            <td className={`px-3 py-2 text-xs ${p.split ? 'text-blue-600 pl-5' : 'text-gray-400'}`}>{p.split ? `↳ ${p.label}` : p.label}</td>
                             <td className="px-3 py-2 text-xs text-gray-500 whitespace-nowrap">{p.paidAt ? localDay(p.paidAt) : '-'}</td>
                             <td className="px-3 py-2">{p.code || '-'}</td>
                             <td className="px-3 py-2 text-xs text-gray-500 max-w-xs break-words">{p.memo || <span className="text-amber-700">(хоосон)</span>}</td>
                             <td className="px-3 py-2 text-xs text-gray-500 max-w-[10rem] truncate">{p.payer || '-'}</td>
-                            <td className="px-3 py-2 text-right font-medium whitespace-nowrap">{p.amount.toLocaleString()}₮</td>
+                            <td className="px-3 py-2 text-right font-medium whitespace-nowrap">
+                              {p.split && !p.duplicate ? (
+                                <input
+                                  value={partAmt[p.rowNo] ?? String(p.amount)}
+                                  onChange={e => setPartAmt(s => ({ ...s, [p.rowNo]: e.target.value }))}
+                                  className="w-24 text-right text-sm border rounded px-1.5 py-0.5"
+                                  inputMode="numeric" title="Энэ айлын төлсөн дүн"
+                                />
+                              ) : <>{p.amount.toLocaleString()}₮</>}
+                              {p.split?.part === 1 && (
+                                <p className="text-[10px] text-gray-400 mt-1">нийт {p.split.total.toLocaleString()}₮</p>
+                              )}
+                            </td>
                             <td className="px-3 py-2">
                               {p.duplicate ? (
                                 <div className="space-y-1">
@@ -1008,6 +1105,25 @@ export default function AdminEBilling() {
                                 </div>
                               ) : (
                                 <div className="space-y-1">
+                                  {p.split?.part === 1 && (
+                                    <div className="flex items-center gap-1 text-[11px] text-blue-700">
+                                      <span>{p.split.isPos ? 'ПОС' : 'Нийлбэр'} · айлын тоо:</span>
+                                      <button onClick={() => setSplitN(s => ({ ...s, [src]: Math.max(1, p.split!.n - 1) }))}
+                                        className="px-1.5 border rounded bg-white">−</button>
+                                      <b>{p.split.n}</b>
+                                      <button onClick={() => setSplitN(s => ({ ...s, [src]: Math.min(40, p.split!.n + 1) }))}
+                                        className="px-1.5 border rounded bg-white">+</button>
+                                      <button onClick={() => setSplitN(s => ({ ...s, [src]: 1 }))}
+                                        className="ml-1 text-gray-400 hover:text-red-500">хуваахгүй</button>
+                                    </div>
+                                  )}
+                                  {!p.split && !p.resident && !err && (
+                                    <button onClick={() => setSplitN(s => ({ ...s, [src]: 2 }))}
+                                      className={`text-[11px] ${p.isPos ? 'font-semibold text-blue-700' : 'text-gray-400 hover:text-blue-600'}`}
+                                      title="Нэг гүйлгээнд хэд хэдэн айлын төлбөр орсон бол (ПОС, нийлж шилжүүлсэн)">
+                                      ✂ айлуудад хуваах
+                                    </button>
+                                  )}
                                   {p.resident && (
                                     <div>
                                       <span className={err ? 'line-through text-gray-400' : ''}>
@@ -1040,7 +1156,7 @@ export default function AdminEBilling() {
                                   {asIncome ? (
                                     <p className="text-xs text-green-800">💵 СӨХ-ийн бусад орлогод бүртгэнэ — айлын төлбөр биш</p>
                                   ) : p.reason && <p className={`text-xs ${err ? 'text-red-600' : 'text-amber-800'}`}>⚠ {p.reason}</p>}
-                                  {!p.resident && !err && (
+                                  {!p.resident && !err && !p.split && (
                                     <select value={p.incomeCat || ''} onChange={e => setOtherInc(s => ({ ...s, [p.rowNo]: e.target.value }))}
                                       className={`text-xs border rounded px-1 py-0.5 bg-white max-w-[16rem] ${p.incomeCat ? 'border-green-400' : 'border-gray-300'}`}
                                       title="Айлын төлбөр биш бол СӨХ-ийн бусад орлого болгож бүртгэнэ">
