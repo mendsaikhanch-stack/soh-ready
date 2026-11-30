@@ -12,6 +12,9 @@ import { writeAllocatedPayment } from '@/app/lib/payments/allocate';
 // (ICTown 2026-11-30). Одоо мөр бүрийг /payments/record-ийн адил нээлттэй нэхэмжлэхэд
 // ХУУЧНААС нь хуваарилж хаана. paid_at = гүйлгээний огноо (тайлант сар зөв орно).
 //
+// provider = 'manual': payments_provider_check зөвхөн manual/mock/qpay/wire/bank_sms зөвшөөрнө.
+// Хуулгын мөрийг source='ebilling' + external_ref-ээр ялгана.
+//
 // Мөр тус бүр бие даана — нэг мөр унавал бусад нь орно. Vercel-ийн хугацаанд багтаахын
 // тулд клиент 15-аад мөрөөр хувааж илгээнэ.
 
@@ -64,7 +67,7 @@ export async function POST(req: NextRequest) {
       const out = await writeAllocatedPayment({
         sokhId, residentId, amount,
         description: String(r.description || 'Банкны хуулга').slice(0, 300),
-        provider: 'bank_statement', txnPrefix: ref, paidAt, externalRef: ref, source: 'ebilling',
+        provider: 'manual', txnPrefix: ref, paidAt, externalRef: ref, source: 'ebilling',
       });
       existing.add(ref);
       debtDelta.set(residentId, (debtDelta.get(residentId) || 0) + amount);
