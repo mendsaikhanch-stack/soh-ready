@@ -3,6 +3,8 @@
 //      бүрд «төлөгдөөгүй» нэхэмжлэх үүсгэнэ (monthly-invoices.ts)
 //   2) сануулга — төлөх хугацаа дөхсөн / болсон / хэтэрсэн шатанд даргад
 //      SMS + имэйл (invoice-reminders.ts)
+//   3) оршин суугчийн «нэхэмжлэх гарлаа» хүлээгдэж буй мэдэгдлийг push-ээр хүргэнэ
+//      (BILLING_SCHEDULE notify=true СӨХ — одоогоор ICTown)
 // Дараалал чухал: эхлээд нэхэмжлэх үүсч байж сануулах юмтай болно.
 //
 // Vercel cron (Authorization: Bearer CRON_SECRET) эсвэл GET ?key=SECRET
@@ -10,6 +12,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { runInvoiceReminders } from '@/app/lib/platform-billing/invoice-reminders';
 import { generateMonthlyInvoices } from '@/app/lib/platform-billing/monthly-invoices';
+import { deliverPendingForSokh } from '@/app/lib/notifications/deliver';
+import { notifySokhIds } from '@/app/lib/resident-billing/due-date';
 
 export const maxDuration = 60;
 
@@ -34,5 +38,14 @@ export async function GET(request: NextRequest) {
 
   const result = await runInvoiceReminders();
   if (!result.ok) console.error('[cron/invoice-reminders]', result.errors.join('; '));
-  return NextResponse.json({ ...result, invoices, ts: new Date().toISOString() });
+
+  // 3) Оршин суугчийн «нэхэмжлэх гарлаа» мэдэгдэл — шөнийн cron (resident-invoices) үүсгэсэн
+  //    «pending» мөрийг өглөө push-ээр хүргэнэ (шөнө дунд утас дуугаргахгүй).
+  const residentPush = [];
+  const since = new Date(Date.now() - 36 * 3600 * 1000).toISOString(); // хуучирсан мөрийг явуулахгүй
+  for (const sokhId of notifySokhIds()) {
+    try { residentPush.push({ sokhId, ...(await deliverPendingForSokh(sokhId, { since })) }); }
+    catch (e) { console.error('[cron/invoice-reminders] оршин суугчийн мэдэгдэл', sokhId, e); }
+  }
+  return NextResponse.json({ ...result, invoices, residentPush, ts: new Date().toISOString() });
 }

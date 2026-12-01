@@ -24,16 +24,20 @@ export interface DeliveryResult {
 }
 
 /** Тухайн sokh-ийн scheduled_notifications.status='pending', scheduled_at <= now бичлэгүүдийг push илгээх. */
-export async function deliverPendingForSokh(sokhId: number): Promise<DeliveryResult> {
+export async function deliverPendingForSokh(sokhId: number, opts: { since?: string } = {}): Promise<DeliveryResult> {
   ensureVapid();
 
   const now = new Date().toISOString();
-  const { data: pendingNotifs } = await supabaseAdmin
+  let q = supabaseAdmin
     .from('scheduled_notifications')
     .select('id, sokh_id, title, message, attempts')
     .eq('sokh_id', sokhId)
     .eq('status', 'pending')
     .lte('scheduled_at', now);
+  // since: зөвхөн энэ мөчөөс хойш товлогдсон мөр — хэдэн долоо хоног хүргэгдээгүй хуучирсан
+  // мэдэгдлийг cron гэнэт явуулчихгүйн тулд
+  if (opts.since) q = q.gte('scheduled_at', opts.since);
+  const { data: pendingNotifs } = await q;
 
   if (!pendingNotifs || pendingNotifs.length === 0) {
     return { triggered: 0, pushSent: 0, failed: 0 };

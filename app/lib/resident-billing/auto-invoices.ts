@@ -74,6 +74,19 @@ export function openingInvoiceRow(sokhId: number, residentId: number, debt: numb
   };
 }
 
+/** «Шинэ сарын нэхэмжлэх гарлаа» мэдэгдэл (scheduled_notifications мөр) */
+export function newInvoiceNotification(sokhId: number, month: number, now: Date) {
+  return {
+    sokh_id: sokhId,
+    title: `${MONTH_NAMES[month - 1]}ын СӨХ-ийн нэхэмжлэх гарлаа`,
+    message: 'Өмнөх сарын төлөгдөөгүй үлдэгдэлтэй бол энэ сарынхтай нийлсэн дүнгээр гарна. Аппын «Төлбөр» хэсгээс нийт төлөх дүнгээ харж төлнө үү.',
+    type: 'debt', // аппад дарахад «Төлбөр» хэсэг рүү орно
+    target: 'all',
+    status: 'pending',
+    scheduled_at: now.toISOString(),
+  };
+}
+
 interface OrgRow { id: number; name: string; monthly_fee: number | null; auto_invoice_from: string }
 interface ResRow { id: number; debt: number | null; monthly_fee: number | null; building: string | null; apartment: string | null }
 interface InvRow { id: number; resident_id: number; year: number; month: number; amount: number; status: string; paid_amount: number | null; paid_at: string | null; due_date: string | null; created_at: string }
@@ -118,7 +131,7 @@ export async function runResidentInvoices(now: Date = new Date()): Promise<Resid
     const residents = (resData || []) as ResRow[];
 
     // 1) Энэ сарын нэхэмжлэх (өрөнд НЭМЭХГҮЙ — хугацаа нь болоогүй).
-    //    СӨХ-ийн хуваарь: M сарынх M сарын issueDay-нд үүснэ (анхдагч 1, ICTown 10).
+    //    СӨХ-ийн хуваарь: M сарынх M сарын issueDay-нд үүснэ (анхдагч 1).
     const sched = billingSchedule(sokhId);
     if (ym(today.year, today.month) >= ym(fy, fm) && today.day >= sched.issueDay) {
       // Тоотын схемтэй СӨХ-д (ICTown) өөрөө бүртгүүлсэн давхар / буруу тоотын мөрт нэхэмжлэхгүй:
@@ -163,6 +176,20 @@ export async function runResidentInvoices(now: Date = new Date()): Promise<Resid
           .select('amount');
         if (insErr) result.errors.push(`${o.name}: нэхэмжлэх үүсгэж чадсангүй — ${insErr.message}`);
         for (const inv of inserted || []) { summary.created++; summary.createdAmount += Number(inv.amount); }
+      }
+      // Шинэ сарын нэхэмжлэх гарсныг айлуудад мэдэгдэнэ: СӨХ-д сард НЭГ мэдэгдэл (гарчгаар давхардал
+      // шалгана). Айл бүрийн нийлсэн дүн — өмнөх сарын үлдэгдэл + энэ сар — аппын «Төлбөр» хэсэгт
+      // харагдана. Энэ cron шөнө 00:10-д ажилладаг тул push-ийг энд ЯВУУЛАХГҮЙ — «pending» мөрийг
+      // өглөөний cron (invoice-reminders, 09:30) deliverPendingForSokh-оор хүргэнэ.
+      if (sched.notify && rows.length) {
+        const n = newInvoiceNotification(sokhId, today.month, now);
+        const { data: sentBefore, error: chkErr } = await supabaseAdmin.from('scheduled_notifications')
+          .select('id').eq('sokh_id', sokhId).eq('title', n.title).gte('scheduled_at', `${today.year}-01-01`).limit(1);
+        if (chkErr) result.errors.push(`${o.name}: мэдэгдэл шалгаж чадсангүй — ${chkErr.message}`);
+        else if (!sentBefore?.length) {
+          const { error: nErr } = await supabaseAdmin.from('scheduled_notifications').insert(n);
+          if (nErr) result.errors.push(`${o.name}: мэдэгдэл үүсгэж чадсангүй — ${nErr.message}`);
+        }
       }
     }
 
