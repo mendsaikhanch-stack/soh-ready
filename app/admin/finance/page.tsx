@@ -9,6 +9,7 @@ import { residentDueDate } from '@/app/lib/resident-billing/due-date';
 import * as XLSX from 'xlsx';
 import { isIncomeItem } from '@/app/lib/budget-items';
 import { EXPENSE_CATEGORIES } from '@/app/lib/finance/expense-categories';
+import { planCarry, planCarryTotals } from '@/app/lib/finance/plan-carry';
 
 type Tab = 'overview' | 'income' | 'expenses' | 'budget' | 'invoices' | 'reserve' | 'debts' | 'payables' | 'annual';
 
@@ -46,8 +47,9 @@ export default function AdminFinanceHub() {
   const [payments, setPayments] = useState<Payment[]>([]);
   const [allPayments, setAllPayments] = useState<Payment[]>([]);
   // Зардлыг ЖИЛЭЭР нь татна — сарын жагсаалт үүнээс шүүгдэнэ (Жилийн нэгтгэлд хэрэгтэй)
-  const [yearBudgetItems, setYearBudgetItems] = useState<BudgetItem[]>([]);
-  const [budgetPlans, setBudgetPlans] = useState<BudgetPlan[]>([]);
+  // Бүх оны мөр — шилжих өглөгийг эхний төлөвлөгөөнөөс хойш тооцно (plan-carry.ts)
+  const [allBudgetItems, setAllBudgetItems] = useState<BudgetItem[]>([]);
+  const [allBudgetPlans, setAllBudgetPlans] = useState<BudgetPlan[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [invFilter, setInvFilter] = useState<'all' | 'paid' | 'unpaid'>('all');
   const [filterByMonth, setFilterByMonth] = useState(false);
@@ -120,8 +122,8 @@ export default function AdminFinanceHub() {
       residentIds.length
         ? adminSelectAll(() => adminFrom('payments').select('*').in('resident_id', residentIds).order('id', { ascending: true }))
         : Promise.resolve({ data: [] }),
-      adminFrom('budget_items').select('*').eq('sokh_id', sokhId).eq('year', year).order('amount', { ascending: false }),
-      adminFrom('budget_plans').select('*').eq('sokh_id', sokhId).eq('month', month).eq('year', year),
+      adminSelectAll(() => adminFrom('budget_items').select('*').eq('sokh_id', sokhId).order('id', { ascending: true })),
+      adminSelectAll(() => adminFrom('budget_plans').select('*').eq('sokh_id', sokhId).order('id', { ascending: true })),
       // Хуудаслана: олон блоктой СӨХ-д нээлттэй нэхэмжлэх 1000-аас давж, сүүлийн сарууд чимээгүй дутдаг байсан
       adminSelectAll(() => adminFrom('invoices').select('*').eq('sokh_id', sokhId).in('status', ['pending', 'overdue', 'partial']).order('id', { ascending: true })),
       adminFrom('reserve_fund').select('*').eq('sokh_id', sokhId).order('occurred_at', { ascending: false }).limit(100),
@@ -140,8 +142,8 @@ export default function AdminFinanceHub() {
     setResidents(residentList);
     setPayments(monthPayments);
     setAllPayments(allPayList);
-    setYearBudgetItems((items as unknown as BudgetItem[]) || []);
-    setBudgetPlans((plans as unknown as BudgetPlan[]) || []);
+    setAllBudgetItems((items as unknown as BudgetItem[]) || []);
+    setAllBudgetPlans((plans as unknown as BudgetPlan[]) || []);
     setInvoices((inv as unknown as Invoice[]) || []);
     setReserveEntries((rf as unknown as ReserveEntry[]) || []);
     setPayables((pyb as unknown as Payable[]) || []);
@@ -325,6 +327,8 @@ export default function AdminFinanceHub() {
   // ===== Тооцоо =====
   // Сарын зардал = жилийн жагсаалтаас тухайн сарынх (нэмэлт хүсэлт хийхгүй)
   // budget_items нь одоо ЗАРДАЛ ба БУСАД ОРЛОГО хоёуланг агуулна — type эсвэл *_income ангиллаар салгана
+  const yearBudgetItems = allBudgetItems.filter(i => i.year === year).sort((a, b) => Number(b.amount) - Number(a.amount));
+  const budgetPlans = allBudgetPlans.filter(p => p.year === year && p.month === month);
   const yearExpenseItems = yearBudgetItems.filter(i => !isIncomeItem(i));
   const yearIncomeItems = yearBudgetItems.filter(isIncomeItem);
   const budgetItems = yearExpenseItems
@@ -426,6 +430,11 @@ export default function AdminFinanceHub() {
 
   // Жилийн нийт орлого = гишүүдийн хураамж + бусад орлого
   const yearIncome = yearFeeIncome + yearIncomeItems.reduce((s, i) => s + Number(i.amount), 0);
+
+  // ===== Төсөв: төлөвлөгөө / шилжсэн өглөг / бодит төлөлт =====
+  const carryRows = planCarry(allBudgetPlans, allBudgetItems.filter(i => !isIncomeItem(i)), year, month);
+  const carryTotals = planCarryTotals(carryRows);
+  const planIdOf = (category: string) => budgetPlans.find(p => p.category === category)?.id;
 
   // ===== Өглөг =====
   const payablesOpen = payables.filter(p => p.status !== 'paid');
@@ -782,7 +791,7 @@ export default function AdminFinanceHub() {
           {tab === 'budget' && (
             <div>
               <div className="flex items-center justify-between mb-4">
-                <p className="text-sm text-gray-500">Төсөв vs Бодит зардлын харьцуулалт</p>
+                <p className="text-sm text-gray-500">Төлөвлөгөө, бодит зарлага, шилжих өглөг — {months[month - 1]} {year}</p>
                 <button onClick={() => setShowPlanForm(!showPlanForm)} className="bg-purple-600 text-white px-4 py-2 rounded-lg text-sm hover:bg-purple-700">+ Төсөв нэмэх</button>
               </div>
 
@@ -802,49 +811,91 @@ export default function AdminFinanceHub() {
                 </div>
               )}
 
+              <div className="grid grid-cols-4 gap-4 mb-4">
+                <KpiCard label="Энэ сарын төлөвлөгөө" value={`${carryTotals.planned.toLocaleString()}₮`} sub={`${budgetPlans.length} ангилал`} color="purple" />
+                <KpiCard label="Өмнөх сараас шилжсэн өглөг" value={`${carryTotals.carryIn.toLocaleString()}₮`} sub="төлөгдөөгүй үлдсэн үүрэг" color={carryTotals.carryIn ? 'red' : 'green'} />
+                <KpiCard label="Бодит зарлага" value={`${carryTotals.paid.toLocaleString()}₮`} sub={`нийт төлөх ${carryTotals.due.toLocaleString()}₮`} color="orange" />
+                <KpiCard label="Дараа сард шилжих өглөг" value={`${carryTotals.carryOut.toLocaleString()}₮`} sub={carryTotals.saved ? `хэмнэлт ${carryTotals.saved.toLocaleString()}₮` : ''} color={carryTotals.carryOut ? 'red' : 'green'} />
+              </div>
+
               <div className="bg-white border rounded-xl overflow-hidden">
                 <table className="w-full text-sm">
                   <thead className="bg-gray-50 border-b">
                     <tr>
                       <th className="px-4 py-3 text-left text-xs text-gray-500">Ангилал</th>
                       <th className="px-4 py-3 text-right text-xs text-gray-500">Төлөвлөгөө</th>
-                      <th className="px-4 py-3 text-right text-xs text-gray-500">Бодит</th>
-                      <th className="px-4 py-3 text-right text-xs text-gray-500">Зөрүү</th>
+                      <th className="px-4 py-3 text-right text-xs text-gray-500">Өмнөх сарын өглөг</th>
+                      <th className="px-4 py-3 text-right text-xs text-gray-500">Нийт төлөх</th>
+                      <th className="px-4 py-3 text-right text-xs text-gray-500">Төлсөн (бодит)</th>
+                      <th className="px-4 py-3 text-right text-xs text-gray-500">Үлдэгдэл</th>
                       <th className="px-4 py-3 text-left text-xs text-gray-500">Гүйцэтгэл</th>
                       <th className="px-4 py-3 text-right text-xs text-gray-500"></th>
                     </tr>
                   </thead>
                   <tbody>
-                    {budgetPlans.map(p => {
-                      const c = getCat(p.category);
-                      const actual = budgetItems.filter(i => i.category === p.category).reduce((s, i) => s + i.amount, 0);
-                      const diff = p.planned_amount - actual;
-                      const pct = p.planned_amount > 0 ? (actual / p.planned_amount * 100) : 0;
-                      const over = pct > 100;
+                    {carryRows.map(r => {
+                      const c = getCat(r.category);
+                      const pct = r.due > 0 ? (r.paid / r.due * 100) : 0;
+                      const planId = planIdOf(r.category);
                       return (
-                        <tr key={p.id} className="border-b hover:bg-gray-50">
-                          <td className="px-4 py-3">{c.icon} {c.label}</td>
-                          <td className="px-4 py-3 text-right font-medium">{p.planned_amount.toLocaleString()}₮</td>
-                          <td className="px-4 py-3 text-right">{actual.toLocaleString()}₮</td>
-                          <td className={`px-4 py-3 text-right font-medium ${diff < 0 ? 'text-red-600' : 'text-green-600'}`}>{diff >= 0 ? '+' : ''}{diff.toLocaleString()}₮</td>
+                        <tr key={r.category} className="border-b hover:bg-gray-50">
+                          <td className="px-4 py-3">{c.icon} {c.label}{!r.hasPlan && !r.carryIn && <span className="ml-1.5 text-[10px] text-gray-400">төлөвлөөгүй</span>}</td>
+                          <td className="px-4 py-3 text-right font-medium">{r.hasPlan ? `${r.planned.toLocaleString()}₮` : '—'}</td>
+                          <td className={`px-4 py-3 text-right ${r.carryIn ? 'text-red-600 font-medium' : 'text-gray-300'}`}>{r.carryIn ? `${r.carryIn.toLocaleString()}₮` : '—'}</td>
+                          <td className="px-4 py-3 text-right">{r.due.toLocaleString()}₮</td>
+                          <td className="px-4 py-3 text-right">
+                            {r.paid.toLocaleString()}₮
+                            {r.paidToCarry > 0 && <div className="text-[10px] text-gray-400">үүнээс өмнөх сарынх {r.paidToCarry.toLocaleString()}₮</div>}
+                          </td>
+                          <td className="px-4 py-3 text-right font-medium">
+                            {r.over > 0 ? (
+                              <span className="text-red-600">−{r.over.toLocaleString()}₮<div className="text-[10px] font-normal">{r.hasPlan || r.carryIn ? 'хэтрэлт' : 'төлөвлөөгүй зардал'}</div></span>
+                            ) : r.remaining === 0 ? (
+                              <span className="text-green-600">0₮</span>
+                            ) : r.obligation ? (
+                              <span className="text-red-600">{r.remaining.toLocaleString()}₮<div className="text-[10px] font-normal">өглөг — дараа сард шилжинэ</div></span>
+                            ) : (
+                              <span className="text-green-600">{r.remaining.toLocaleString()}₮<div className="text-[10px] font-normal">хэмнэлт</div></span>
+                            )}
+                          </td>
                           <td className="px-4 py-3">
-                            <div className="flex items-center gap-2">
-                              <div className="flex-1 bg-gray-100 rounded-full h-2 max-w-[120px]">
-                                <div className={`h-2 rounded-full ${over ? 'bg-red-500' : 'bg-green-500'}`} style={{ width: `${Math.min(100, pct)}%` }} />
+                            {r.due > 0 && (
+                              <div className="flex items-center gap-2">
+                                <div className="flex-1 bg-gray-100 rounded-full h-2 max-w-[120px]">
+                                  <div className={`h-2 rounded-full ${pct > 100 ? 'bg-red-500' : 'bg-green-500'}`} style={{ width: `${Math.min(100, pct)}%` }} />
+                                </div>
+                                <span className={`text-xs font-medium ${pct > 100 ? 'text-red-600' : 'text-gray-500'}`}>{pct.toFixed(0)}%</span>
                               </div>
-                              <span className={`text-xs font-medium ${over ? 'text-red-600' : 'text-gray-500'}`}>{pct.toFixed(0)}%</span>
-                            </div>
+                            )}
                           </td>
                           <td className="px-4 py-3 text-right">
-                            <button onClick={() => delPlan(p.id)} className="text-xs text-red-400 hover:underline">Устгах</button>
+                            {planId != null && <button onClick={() => delPlan(planId)} className="text-xs text-red-400 hover:underline">Устгах</button>}
                           </td>
                         </tr>
                       );
                     })}
-                    {budgetPlans.length === 0 && <tr><td colSpan={6} className="px-4 py-8 text-center text-gray-400">Төсвийн төлөвлөгөө оруулаагүй</td></tr>}
+                    {carryRows.length === 0 && <tr><td colSpan={8} className="px-4 py-8 text-center text-gray-400">Төсвийн төлөвлөгөө оруулаагүй</td></tr>}
                   </tbody>
+                  {carryRows.length > 0 && (
+                    <tfoot className="bg-gray-50 font-semibold">
+                      <tr>
+                        <td className="px-4 py-3">Нийт</td>
+                        <td className="px-4 py-3 text-right">{carryTotals.planned.toLocaleString()}₮</td>
+                        <td className="px-4 py-3 text-right text-red-600">{carryTotals.carryIn.toLocaleString()}₮</td>
+                        <td className="px-4 py-3 text-right">{carryTotals.due.toLocaleString()}₮</td>
+                        <td className="px-4 py-3 text-right">{carryTotals.paid.toLocaleString()}₮</td>
+                        <td className="px-4 py-3 text-right text-red-600">{carryTotals.carryOut.toLocaleString()}₮<div className="text-[10px] font-normal">шилжих өглөг</div></td>
+                        <td colSpan={2}></td>
+                      </tr>
+                    </tfoot>
+                  )}
                 </table>
               </div>
+              <p className="text-xs text-gray-400 mt-3">
+                «Төлсөн» нь тухайн сард данснаас гарсан мөнгө. Цалин, НДШ, татвар, лифт, хог, цахилгаан, дулаан, ус, харуул, программ, даатгал зэрэг
+                сар бүрийн үүргийн төлөгдөөгүй үлдэгдэл дараа сард өглөг болж шилжинэ; төлбөр эхлээд хуучин өглөгийг хаана.
+                Засвар, материал, бичиг хэргийн зарцуулаагүй төсөв нь хэмнэлт — шилжихгүй.
+              </p>
             </div>
           )}
 
