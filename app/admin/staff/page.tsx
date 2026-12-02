@@ -21,6 +21,8 @@ interface Staff {
 interface StaffSalary { id: number; staff_id: number; amount: number; }
 
 const roleOptions = [
+  // director/manager = удирдлага — цалин нь санхүүд «Удирдлагын зардал» болно (app/lib/finance/accrued-payroll.ts)
+  { value: 'director', label: 'Дарга / Гүйцэтгэх захирал', icon: '🧑‍💼' },
   { value: 'manager', label: 'Менежер', icon: '👔' },
   { value: 'janitor', label: 'Цэвэрлэгч', icon: '🧹' },
   { value: 'security', label: 'Харуул', icon: '💂' },

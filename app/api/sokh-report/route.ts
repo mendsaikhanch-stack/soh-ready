@@ -14,6 +14,7 @@
 //     регистрийн дугаар байдаг тул гүйлгээ тус бүрийн тайлбарыг оршин суугчдад гаргахгүй.
 
 import { NextRequest, NextResponse } from 'next/server';
+import { accruedPayrollItems, type PayrollLike } from '@/app/lib/finance/accrued-payroll';
 import { periodKey } from '@/app/lib/finance/period';
 import { supabaseAdmin } from '@/app/lib/supabase-admin';
 import { rateLimit } from '@/app/lib/rate-limit';
@@ -92,7 +93,14 @@ export async function GET(req: NextRequest) {
           .in('month', months).order('id').range(f, t)),
     ]);
 
-    const inPeriod = items.filter((i) => keys.has(i.year * 100 + i.month));
+    // Тооцсон, олгоогүй цалин (payroll draft) — зардалд сар сардаа орно, дансны үлдэгдэлд (cashEnd) ОРОХГҮЙ.
+    // Хүснэгт байхгүй / алдаа гарвал хоосон гэж үзнэ.
+    const { data: drafts } = await supabaseAdmin.from('payroll_entries')
+      .select('id, staff_name, role, year, month, base_salary, bonus, si_employer, status')
+      .eq('sokh_id', sokhId).eq('status', 'draft').eq('year', year);
+    const accrued = accruedPayrollItems((drafts as PayrollLike[] | null) || []).filter((i) => keys.has(i.year * 100 + i.month));
+
+    const inPeriod = [...items.filter((i) => keys.has(i.year * 100 + i.month)), ...accrued];
     const incomeItems = inPeriod.filter(isIncomeItem);
     const expenseItems = inPeriod.filter((i) => !isIncomeItem(i));
     const collectedOf = (k: number) => payments.filter((p) => periodKey(sokhId, p.paid_at) === k).reduce((s, p) => s + Number(p.amount), 0);
@@ -143,6 +151,8 @@ export async function GET(req: NextRequest) {
       series,
       cashEnd,
       openingDate: openDate,
+      // expense-д багтсан, гэхдээ хараахан олгоогүй цалин (СӨХ-ийн өглөг)
+      accruedUnpaid: accrued.reduce((s, i) => s + Number(i.amount), 0),
     });
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 500 });

@@ -20,6 +20,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import * as XLSX from 'xlsx';
+import { payrollCategory } from '@/app/lib/finance/accrued-payroll';
 import { adminFrom } from '@/app/lib/admin-db';
 import { getAdminSokhId } from '@/app/lib/admin-config';
 
@@ -41,7 +42,7 @@ interface Org {
 }
 
 const roleLabels: Record<string, string> = {
-  manager: 'Менежер', janitor: 'Цэвэрлэгч', security: 'Харуул',
+  director: 'Дарга / Гүйцэтгэх захирал', manager: 'Менежер', janitor: 'Цэвэрлэгч', security: 'Харуул',
   plumber: 'Сантехникч', electrician: 'Цахилгаанчин', other: 'Бусад',
 };
 const months = ['1-р сар','2-р сар','3-р сар','4-р сар','5-р сар','6-р сар','7-р сар','8-р сар','9-р сар','10-р сар','11-р сар','12-р сар'];
@@ -201,7 +202,8 @@ export default function PayrollPage() {
     }).eq('id', e.id);
     await adminFrom('budget_items').insert([{
       sokh_id: sokhId, type: 'expense', name: `Цалин — ${e.staff_name}`,
-      category: 'salary', amount: cost, month, year,
+      // Удирдлагын цалин → «Удирдлагын зардал»; бусад → «Цалин»
+      category: payrollCategory(e.role), amount: cost, month, year,
       description: `${months[month - 1]} ${year} цалин, НДШ`,
     }]);
     setBusy(false);

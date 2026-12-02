@@ -38,6 +38,8 @@ interface Report {
   expenseByCategory?: { category: string; amount: number }[];
   series?: { month: number; income: number; expense: number }[];
   cashEnd?: number | null;
+  /** Зардалд багтсан, хараахан олгоогүй цалин (СӨХ-ийн өглөг) */
+  accruedUnpaid?: number;
 }
 
 export default function ResidentFinanceReport() {
@@ -154,7 +156,7 @@ export default function ResidentFinanceReport() {
               <div className="bg-white rounded-xl p-4 shadow-sm">
                 <p className="text-xs text-gray-500">Зарцуулсан</p>
                 <p className="text-xl font-bold text-red-500">{fmt(expense)}</p>
-                <p className="text-[10px] text-gray-400 mt-1">{data.expenseByCategory?.length || 0} ангилал</p>
+                <p className="text-[10px] text-gray-400 mt-1">{data.expenseByCategory?.length || 0} ангилал{data.accruedUnpaid ? ` · үүнээс олгоогүй цалин ${fmt(data.accruedUnpaid)}` : ''}</p>
               </div>
             </div>
 

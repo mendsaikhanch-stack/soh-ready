@@ -26,7 +26,7 @@ export const EXPENSE_CATEGORIES: ExpenseCategory[] = [
   { value: 'water', label: 'Ус', icon: '💧', color: '#06B6D4' },
   { value: 'heating', label: 'Дулаан', icon: '🔥', color: '#F97316' },
   { value: 'security', label: 'Харуул, хамгаалалт', icon: '💂', color: '#EF4444' },
-  { value: 'admin', label: 'Удирдлага, бичиг хэрэг', icon: '🗂', color: '#475569' },
+  { value: 'admin', label: 'Удирдлагын зардал', icon: '🗂', color: '#475569' },
   { value: 'software', label: 'Програм хангамж', icon: '💻', color: '#7C3AED' },
   { value: 'sms', label: 'Мсж / мэдэгдэл', icon: '💬', color: '#0D9488' },
   { value: 'bank_fee', label: 'Банкны шимтгэл', icon: '🏧', color: '#64748B' },

@@ -7,13 +7,15 @@ import { withPeriod } from '@/app/lib/finance/period';
 import { getAdminSokhId } from '@/app/lib/admin-config';
 import { residentDueDate } from '@/app/lib/resident-billing/due-date';
 import * as XLSX from 'xlsx';
+import { accruedPayrollItems, type PayrollLike } from '@/app/lib/finance/accrued-payroll';
 import { isIncomeItem } from '@/app/lib/budget-items';
 import { EXPENSE_CATEGORIES } from '@/app/lib/finance/expense-categories';
 import { planCarry, planCarryTotals } from '@/app/lib/finance/plan-carry';
 
 type Tab = 'overview' | 'income' | 'expenses' | 'budget' | 'invoices' | 'reserve' | 'debts' | 'payables' | 'annual';
 
-interface BudgetItem { id: number; category: string; amount: number; month: number; year: number; description: string; type?: string; name?: string; }
+// accrued = тооцсон, олгоогүй цалин (payroll_entries draft) — budget_items-д БАЙХГҮЙ, засах/устгах боломжгүй
+interface BudgetItem { id: number; category: string; amount: number; month: number; year: number; description: string; type?: string; name?: string; accrued?: boolean; }
 interface BudgetPlan { id: number; category: string; planned_amount: number; month: number; year: number; notes: string; }
 // period_year/period_month = тайлант сар (СӨХ-ийн тасалбараар, app/lib/finance/period.ts)
 interface Payment { id: number; resident_id: number; amount: number; description: string; paid_at: string; period_year: number; period_month: number; }
@@ -55,6 +57,7 @@ export default function AdminFinanceHub() {
   const [filterByMonth, setFilterByMonth] = useState(false);
   const [reserveEntries, setReserveEntries] = useState<ReserveEntry[]>([]);
   const [payables, setPayables] = useState<Payable[]>([]);
+  const [draftPayroll, setDraftPayroll] = useState<PayrollLike[]>([]);
   // Миграц гараар ажиллуулдаг тул хүснэгт үүсээгүй байж болно — чимээгүй
   // хоосон харагдвал дарга «ажиллахгүй байна» гэж ойлгоно. Тиймээс хэлнэ.
   const [payablesError, setPayablesError] = useState('');
@@ -131,6 +134,9 @@ export default function AdminFinanceHub() {
       adminFrom('reserve_fund').select('*').eq('sokh_id', sokhId).order('occurred_at', { ascending: false }).limit(100),
       adminFrom('payables').select('*').eq('sokh_id', sokhId).order('due_date', { ascending: true }),
     ]);
+    // Тооцсон, олгоогүй цалин. Хүснэгт байхгүй (миграц хийгээгүй) бол чимээгүй хоосон.
+    const { data: drafts } = await adminFrom('payroll_entries').select('id,staff_name,role,year,month,base_salary,bonus,si_employer,status').eq('sokh_id', sokhId).eq('status', 'draft');
+    setDraftPayroll((drafts as unknown as PayrollLike[]) || []);
 
     // Тухайн сарын төлбөрийг JS талд шүүнэ (proxy нь огнооны хязгаар дэмждэггүй)
     const allPayList = withPeriod(sokhId, (allPay as unknown as Payment[]) || [])
@@ -331,7 +337,12 @@ export default function AdminFinanceHub() {
   // budget_items нь одоо ЗАРДАЛ ба БУСАД ОРЛОГО хоёуланг агуулна — type эсвэл *_income ангиллаар салгана
   const yearBudgetItems = allBudgetItems.filter(i => i.year === year).sort((a, b) => Number(b.amount) - Number(a.amount));
   const budgetPlans = allBudgetPlans.filter(p => p.year === year && p.month === month);
-  const yearExpenseItems = yearBudgetItems.filter(i => !isIncomeItem(i));
+  // Зардал = дансаас гарсан (budget_items) + тооцсон, олгоогүй цалин. Төсвийн «төлсөн» ба мөнгөн үлдэгдэлд
+  // олгоогүй цалин ОРОХГҮЙ (allBudgetItems-ээс тооцно) — тэнд төлөгдөөгүй өглөг болж харагдана.
+  const accruedAll: BudgetItem[] = accruedPayrollItems(draftPayroll);
+  const accruedTotal = accruedAll.reduce((s, i) => s + i.amount, 0);
+  const yearExpenseItems = [...yearBudgetItems.filter(i => !isIncomeItem(i)), ...accruedAll.filter(i => i.year === year)]
+    .sort((a, b) => Number(b.amount) - Number(a.amount));
   const yearIncomeItems = yearBudgetItems.filter(isIncomeItem);
   const budgetItems = yearExpenseItems
     .filter(i => i.month === month)
@@ -339,7 +350,8 @@ export default function AdminFinanceHub() {
   const monthIncomeItems = yearIncomeItems.filter(i => i.month === month);
 
   const monthIncome = payments.reduce((s, p) => s + Number(p.amount), 0);
-  const monthExpense = budgetItems.reduce((s, i) => s + i.amount, 0);
+  const monthExpense = budgetItems.reduce((s, i) => s + Number(i.amount), 0);
+  const monthAccrued = budgetItems.filter(i => i.accrued).reduce((s, i) => s + Number(i.amount), 0);
   const monthNet = monthIncome - monthExpense;
   const expectedMonthly = residents.reduce((s, r) => s + feeOf(r), 0);
   // Тарифын хураангуй: бүх айл ижил дүнтэй юу, эсвэл ялгавартай юу
@@ -486,6 +498,7 @@ export default function AdminFinanceHub() {
         'Ангилал': getCat(i.category).label,
         'Дүн': Number(i.amount),
         'Тайлбар': i.description,
+        'Төлөв': i.accrued ? 'Тооцсон, олгоогүй' : 'Төлсөн',
       }))
     ), `${year} - Зардал`);
 
@@ -736,7 +749,9 @@ export default function AdminFinanceHub() {
           {tab === 'expenses' && (
             <div>
               <div className="flex items-center justify-between mb-4">
-                <p className="text-sm text-gray-500">Нийт зардал: <span className="font-bold text-orange-600">{monthExpense.toLocaleString()}₮</span></p>
+                <p className="text-sm text-gray-500">Нийт зардал: <span className="font-bold text-orange-600">{monthExpense.toLocaleString()}₮</span>
+                  {monthAccrued > 0 && <span className="ml-2 text-xs text-red-600">үүнээс тооцсон, олгоогүй цалин −{monthAccrued.toLocaleString()}₮ (дансаас гараагүй)</span>}
+                </p>
                 <button onClick={() => setShowExpForm(!showExpForm)} className="bg-orange-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-orange-700">+ Зардал нэмэх</button>
               </div>
 
@@ -773,12 +788,14 @@ export default function AdminFinanceHub() {
                       const pct = monthExpense > 0 ? (i.amount / monthExpense * 100).toFixed(1) : '0';
                       return (
                         <tr key={i.id} className="border-b hover:bg-gray-50">
-                          <td className="px-4 py-3">{c.icon} {c.label}</td>
-                          <td className="px-4 py-3 text-right font-medium">{i.amount.toLocaleString()}₮</td>
+                          <td className="px-4 py-3">{c.icon} {c.label}{i.accrued && <span className="ml-2 text-[11px] px-1.5 py-0.5 rounded-full bg-red-50 text-red-600 border border-red-200">олгоогүй</span>}</td>
+                          <td className={`px-4 py-3 text-right font-medium ${i.accrued ? 'text-red-600' : ''}`}>{i.accrued ? '−' : ''}{i.amount.toLocaleString()}₮</td>
                           <td className="px-4 py-3 text-right text-gray-500">{pct}%</td>
                           <td className="px-4 py-3 text-gray-500">{i.description}</td>
                           <td className="px-4 py-3 text-right">
-                            <button onClick={() => delExpense(i.id)} className="text-xs text-red-400 hover:underline">Устгах</button>
+                            {i.accrued
+                              ? <Link href="/admin/payroll" className="text-xs text-blue-600 hover:underline">Цалин хуудас →</Link>
+                              : <button onClick={() => delExpense(i.id)} className="text-xs text-red-400 hover:underline">Устгах</button>}
                           </td>
                         </tr>
                       );
@@ -1106,6 +1123,12 @@ export default function AdminFinanceHub() {
                 <KpiCard label="Хугацаа хэтэрсэн" value={String(payablesOverdue)} sub={payablesOverdue ? 'яаралтай' : 'байхгүй'} color={payablesOverdue ? 'red' : 'green'} />
                 <KpiCard label={`${year} онд төлсөн`} value={`${payablesPaidYear.toLocaleString()}₮`} sub="" color="blue" />
               </div>
+              {accruedTotal > 0 && (
+                <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg p-3 text-sm mb-4 flex items-center justify-between gap-3">
+                  <span>Тооцсон, олгоогүй цалин: <b>−{accruedTotal.toLocaleString()}₮</b> ({accruedAll.length} мөр) — СӨХ ажилтнууддаа өртэй. Сар сарынхаа зардалд орсон, дансны үлдэгдэлд нөлөөлөөгүй.</span>
+                  <Link href="/admin/payroll" className="shrink-0 text-xs px-3 py-1.5 bg-white border border-red-200 rounded-lg hover:bg-red-100">Цалин хуудас →</Link>
+                </div>
+              )}
 
               {payablesError && (
                 <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-xl p-3 text-sm mb-4">
