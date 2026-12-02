@@ -8,6 +8,7 @@ import Field from '@/app/components/Field';
 import { UNIT_SCHEMES, resolveUnitReference, type UnitScheme } from '@/app/lib/bank-sms/unit-address';
 import { num, parseDate, HEADER_SCAN_ROWS, localDay } from '@/app/lib/finance/statement-parse';
 import ExpenseImport from './ExpenseImport';
+import { readStatementFile, STATEMENT_ACCEPT } from '@/app/lib/finance/statement-file';
 import { INCOME_CATEGORIES, guessIncomeCategory } from '@/app/lib/finance/expense-categories';
 
 const getIncomeLabel = (c: string) => INCOME_CATEGORIES.find(x => x.value === c)?.label || 'Бусад орлого';
@@ -124,6 +125,9 @@ export default function AdminEBilling() {
 
   // Импорт
   const [rawRows, setRawRows] = useState<unknown[][]>([]);
+  /** PDF / зураг уншиж буй явц, ба зургаас (OCR) уншсан бол анхааруулга */
+  const [reading, setReading] = useState('');
+  const [ocrInfo, setOcrInfo] = useState<{ warnings: string[] } | null>(null);
   const [headerRow, setHeaderRow] = useState(0);
   const [mapping, setMapping] = useState<Record<ColumnKey, number>>({ code: -1, amount: -1, date: -1, memo: -1, payer: -1, ref: -1 });
   const [existingRefs, setExistingRefs] = useState<Set<string>>(new Set());
@@ -312,15 +316,17 @@ export default function AdminEBilling() {
   };
 
   const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
     setError('');
     setResult('');
+    setOcrInfo(null);
     try {
-      const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
-      const ws = wb.Sheets[wb.SheetNames[0]];
-      const rows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
-      if (!rows.length) { setError('Файл хоосон байна'); return; }
+      setReading('Файл уншиж байна…');
+      const st = await readStatementFile(files, setReading);
+      const rows = st.rows;
+      if (!rows.length) { setError(st.source === 'excel' ? 'Файл хоосон байна' : 'Файлаас гүйлгээ уншиж чадсангүй. Илүү тод зураг, эсвэл банкнаас татсан PDF / Excel оруулна уу.'); return; }
+      if (st.ocr) setOcrInfo({ warnings: st.warnings });
 
       // Толгой мөрийг олох — эхний мөрүүдээс хамгийн олон багана таньсныг сонгоно
       // (зарим хуулгын эхэнд дансны мэдээлэл 10+ мөр байдаг)
@@ -342,8 +348,12 @@ export default function AdminEBilling() {
       setView('all');
       setHeaderRow(bestRow);
       setMapping(guessMapping(rows[bestRow]));
-    } catch {
-      setError('Файлыг уншиж чадсангүй. Excel (.xlsx) эсвэл CSV байх ёстой.');
+    } catch (err) {
+      setError(err instanceof Error && err.message === 'MULTI'
+        ? 'Олон файлыг зөвхөн зургаар (хуулгын хуудаснууд) зэрэг оруулж болно. Excel, PDF-ийг нэг нэгээр нь оруулна уу.'
+        : 'Файлыг уншиж чадсангүй. Excel (.xlsx), CSV, PDF эсвэл зураг (JPG, PNG) байх ёстой.');
+    } finally {
+      setReading('');
     }
     if (fileRef.current) fileRef.current.value = '';
   };
@@ -943,17 +953,42 @@ export default function AdminEBilling() {
         <div className="space-y-4">
           <div className="bg-white border rounded-xl p-5">
             <p className="text-sm text-gray-600 mb-3">
-              Банкнаас ирсэн төлөлтийн тайлан эсвэл дансны хуулгыг оруулна уу (.xlsx / .csv).
+              Банкнаас ирсэн төлөлтийн тайлан эсвэл дансны хуулгыг оруулна уу — Excel, CSV, PDF, эсвэл зураг
+              (хуулгын хуудас бүрийн зургийг зэрэг сонгож болно).
               Орлогыг хэрэглэгчийн код, тоот, гүйлгээний утган дахь тоотоор айлтай тулгана;
               зарлагыг ангиллаар нь зардлын бүртгэлд оруулна.
             </p>
-            <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv" onChange={handleFile} className="hidden" />
-            <button onClick={() => fileRef.current?.click()} className="px-5 py-2.5 bg-blue-600 text-white rounded-lg text-sm font-medium">
-              Файл сонгох
+            <input ref={fileRef} type="file" multiple accept={STATEMENT_ACCEPT} onChange={handleFile} className="hidden" />
+            <button onClick={() => fileRef.current?.click()} disabled={!!reading}
+              className="px-5 py-2.5 bg-blue-600 text-white rounded-lg text-sm font-medium disabled:opacity-60">
+              {reading || 'Файл сонгох'}
             </button>
+            <p className="text-xs text-gray-400 mt-2">
+              Хамгийн найдвартай нь банкнаас татсан Excel эсвэл PDF. Зураг нь тод, эгц, бүх багана (үлдэгдэл хүртэл) багтсан байх ёстой.
+            </p>
             {error && <p className="text-sm text-red-600 mt-3">{error}</p>}
             {result && <p className="text-sm text-green-600 mt-3">{result}</p>}
           </div>
+
+          {rawRows.length > 0 && ocrInfo && (
+            <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 text-sm text-amber-900">
+              <p className="font-semibold">⚠️ Зургаас уншсан хуулга — бүртгэхээс өмнө мөр бүрийг шалгана уу</p>
+              <p className="mt-1 text-xs">
+                Зургаас тоо, үсэг буруу уншигдаж болно. Дүн бүрийг үлдэгдлийн зөрүүгээр шалгасан.
+                Гүйлгээний дугаар буруу уншигдаж болох тул <b>энэ хугацааны хуулгыг дараа нь Excel / PDF-ээр дахин оруулбал зарлага давхардаж болно</b> — нэг хугацааг нэг л хэлбэрээр оруулна уу.
+              </p>
+              {ocrInfo.warnings.length > 0 ? (
+                <div className="mt-2">
+                  <p className="text-xs font-semibold text-red-700">Шалгалтаар таараагүй {ocrInfo.warnings.length} мөр — хуулгатайгаа тулгана уу:</p>
+                  <ul className="mt-1 text-xs list-disc pl-5 max-h-40 overflow-auto">
+                    {ocrInfo.warnings.map((w, i) => <li key={i}>{w}</li>)}
+                  </ul>
+                </div>
+              ) : (
+                <p className="mt-2 text-xs text-green-700">✓ Бүх мөрийн дүн үлдэгдэлтэйгээ таарч байна.</p>
+              )}
+            </div>
+          )}
 
           {rawRows.length > 0 && (
             <>
