@@ -37,7 +37,13 @@ const kindOf = (file: File): StatementSource => {
 async function ocrLines(images: (File | HTMLCanvasElement)[], onProgress: Progress): Promise<OcrLine[]> {
   const Tesseract = await import('tesseract.js');
   let pageNo = 0;
+  // Танилтын файлууд public/tesseract/-д (node_modules/tesseract.js, tesseract.js-core-оос хуулсан — хувилбар
+  // ахиулбал дахин хуулна). CDN биш: сайтын CSP гадны скрипт, blob worker-ийг хаадаг.
   const worker = await Tesseract.createWorker(['mon', 'eng'], 1, {
+    workerPath: '/tesseract/worker.min.js',
+    corePath: '/tesseract/core',
+    langPath: '/tesseract/lang',
+    workerBlobURL: false,
     logger: (m: { status: string; progress: number }) => {
       if (m.status === 'recognizing text') onProgress(`Зургаас уншиж байна… ${pageNo + 1}/${images.length} (${Math.round(m.progress * 100)}%)`);
     },
