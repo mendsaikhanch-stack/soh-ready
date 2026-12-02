@@ -124,8 +124,10 @@ export default function AdminFinanceHub() {
         : Promise.resolve({ data: [] }),
       adminSelectAll(() => adminFrom('budget_items').select('*').eq('sokh_id', sokhId).order('id', { ascending: true })),
       adminSelectAll(() => adminFrom('budget_plans').select('*').eq('sokh_id', sokhId).order('id', { ascending: true })),
-      // Хуудаслана: олон блоктой СӨХ-д нээлттэй нэхэмжлэх 1000-аас давж, сүүлийн сарууд чимээгүй дутдаг байсан
-      adminSelectAll(() => adminFrom('invoices').select('*').eq('sokh_id', sokhId).in('status', ['pending', 'overdue', 'partial']).order('id', { ascending: true })),
+      // БҮХ төлөвийн нэхэмжлэх (хуудаслаж). 11-25-наас зөвхөн нээлттэйг ачаалдаг болсноор «Нэхэмжлэх» таб
+      // төлсөн айлыг огт харуулахгүй, Excel-ийн «Төлсөн» хуудас хоосон, бүх сар холилдож гардаг байсан.
+      // Өр/авлагын тооцоо төлөгдсөнийг өөрөө алгасдаг (invPaid).
+      adminSelectAll(() => adminFrom('invoices').select('*').eq('sokh_id', sokhId).order('id', { ascending: true })),
       adminFrom('reserve_fund').select('*').eq('sokh_id', sokhId).order('occurred_at', { ascending: false }).limit(100),
       adminFrom('payables').select('*').eq('sokh_id', sokhId).order('due_date', { ascending: true }),
     ]);
@@ -369,7 +371,8 @@ export default function AdminFinanceHub() {
     const ra = residents.find(x => x.id === a.resident_id), rb = residents.find(x => x.id === b.resident_id);
     return (ra?.building || '').localeCompare(rb?.building || '') || (Number(ra?.apartment) || 0) - (Number(rb?.apartment) || 0);
   };
-  const monthScopedInvoices = filterByMonth ? invoices.filter(i => i.year === year && i.month === month) : invoices;
+  // «Нэхэмжлэх» таб, түүний Excel нь ҮРГЭЛЖ сонгосон сараар тасална (гарчиг нь «N-р сар YYYY нэхэмжлэх»)
+  const monthScopedInvoices = invoices.filter(i => i.year === year && i.month === month);
   const shownInvoices = monthScopedInvoices
     .filter(i => invFilter === 'all' || (invFilter === 'paid' ? invPaid(i) : !invPaid(i)))
     .slice().sort(unitSort);
@@ -389,7 +392,7 @@ export default function AdminFinanceHub() {
         'Төлсөн огноо': i.paid_at ? new Date(i.paid_at).toLocaleDateString('mn-MN') : '',
       };
     };
-    const sorted = invoices.slice().sort(unitSort);
+    const sorted = monthScopedInvoices.slice().sort(unitSort);
     const paid = sorted.filter(invPaid), unpaid = sorted.filter(i => !invPaid(i));
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(paid.map(row)), `Төлсөн (${paid.length})`);
@@ -921,22 +924,22 @@ export default function AdminFinanceHub() {
               )}
 
               <div className="grid grid-cols-4 gap-3 mb-4">
-                <KpiCard label="Нийт нэхэмжлэх" value={String(invoices.length)} sub="" color="blue" />
-                <KpiCard label="Төлөгдсөн" value={String(invoices.filter(i => i.status === 'paid').length)} sub="" color="green" />
-                <KpiCard label="Хүлээгдэж буй" value={String(invoices.filter(i => i.status === 'pending').length)} sub="" color="amber" />
-                <KpiCard label="Хугацаа хэтэрсэн" value={String(invoices.filter(i => i.status === 'overdue').length)} sub="" color="red" />
+                <KpiCard label="Нийт нэхэмжлэх" value={String(monthScopedInvoices.length)} sub="" color="blue" />
+                <KpiCard label="Төлөгдсөн" value={String(monthScopedInvoices.filter(i => i.status === 'paid').length)} sub="" color="green" />
+                <KpiCard label="Хүлээгдэж буй" value={String(monthScopedInvoices.filter(i => i.status === 'pending').length)} sub="" color="amber" />
+                <KpiCard label="Хугацаа хэтэрсэн" value={String(monthScopedInvoices.filter(i => i.status === 'overdue').length)} sub="" color="red" />
               </div>
 
               <div className="flex items-center justify-between gap-2 mb-3 flex-wrap">
                 <div className="flex gap-1">
-                  {([['all', `Бүгд (${invoices.length})`], ['paid', `Төлсөн (${invoices.filter(invPaid).length})`], ['unpaid', `Төлөөгүй (${invoices.filter(i => !invPaid(i)).length})`]] as const).map(([k, label]) => (
+                  {([['all', `Бүгд (${monthScopedInvoices.length})`], ['paid', `Төлсөн (${monthScopedInvoices.filter(invPaid).length})`], ['unpaid', `Төлөөгүй (${monthScopedInvoices.filter(i => !invPaid(i)).length})`]] as const).map(([k, label]) => (
                     <button key={k} onClick={() => setInvFilter(k)}
                       className={`text-xs px-3 py-1.5 rounded-lg border ${invFilter === k ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-gray-600'}`}>
                       {label}
                     </button>
                   ))}
                 </div>
-                <button onClick={exportInvoiceStatus} disabled={invoices.length === 0}
+                <button onClick={exportInvoiceStatus} disabled={monthScopedInvoices.length === 0}
                   className="text-xs px-3 py-1.5 rounded-lg bg-green-600 text-white disabled:opacity-50">
                   📥 Төлсөн / төлөөгүй Excel
                 </button>
@@ -979,7 +982,7 @@ export default function AdminFinanceHub() {
                         </tr>
                       );
                     })}
-                    {invoices.length === 0 && <tr><td colSpan={7} className="px-4 py-8 text-center text-gray-400">Энэ сарын нэхэмжлэх үүсгээгүй байна</td></tr>}
+                    {monthScopedInvoices.length === 0 && <tr><td colSpan={7} className="px-4 py-8 text-center text-gray-400">Энэ сарын нэхэмжлэх үүсгээгүй байна</td></tr>}
                   </tbody>
                 </table>
               </div>
