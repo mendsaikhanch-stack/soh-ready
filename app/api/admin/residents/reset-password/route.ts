@@ -2,6 +2,8 @@ import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase-admin';
 import { checkAnyAuth } from '@/app/lib/session-token';
 import { residentPwResetLimiter } from '@/app/lib/rate-limit';
+import { findAuthUserIdByEmail } from '@/app/lib/auth-signins';
+import { residentEmail } from '@/app/lib/resident-auth-link';
 
 // Дарга оршин суугчийн нууц үгийг ТҮР нууц үг (= утасны дугаар) болгож сэргээнэ.
 // Оршин суугч нэвтэрсний дараа "Миний мэдээлэл"-ээс өөрөө солино.
@@ -74,81 +76,49 @@ export async function POST(request: Request) {
     );
   }
 
-  const email = `${phone}@toot.app`;
+  const email = residentEmail(phone);
   let authUserId = resident.auth_user_id;
 
-  // Нэвтрэх бүртгэл байхгүй бол шинээр үүсгэнэ (утасгүй импортлогдсон хуучин мөрүүдэд).
-  if (!authUserId) {
-    const { data: created, error: createErr } = await supabaseAdmin.auth.admin.createUser({
-      email,
-      password: phone,
-      email_confirm: true,
-      user_metadata: { name: resident.name, phone },
-    });
-    if (created?.user?.id) {
-      authUserId = created.user.id;
-    } else if (createErr?.message?.includes('already been registered')) {
-      // Бүртгэл нь бий боловч residents мөртэй холбогдоогүй байна — олж холбоно.
-      const { data: list } = await supabaseAdmin.auth.admin.listUsers({ page: 1, perPage: 1000 });
-      authUserId = (list?.users || []).find((u) => u.email === email)?.id || null;
-      if (!authUserId) {
-        return NextResponse.json(
-          { error: 'Нэвтрэх бүртгэлийг олж чадсангүй. Хотол-ийн техникийн багт хандана уу.' },
-          { status: 409 },
-        );
-      }
-      // Хайлт нь user_metadata.phone-оор явдаг тул түүнийг заавал шинэчилнэ.
-      await supabaseAdmin.auth.admin.updateUserById(authUserId, {
-        password: phone,
-        user_metadata: { name: resident.name, phone },
-      });
-    } else {
-      console.error('[residents/reset-password createUser]', createErr?.message);
-      return NextResponse.json({ error: 'Нэвтрэх бүртгэл үүсгэж чадсангүй' }, { status: 500 });
-    }
-    await supabaseAdmin.from('residents').update({ auth_user_id: authUserId }).eq('id', resident.id);
-  } else {
-    // Дарга утсыг нь сольсон эсэхийг шалгана. Холбоотой бүртгэлийн хаяг одоогийн
-    // утастай таарахгүй байхад ЗӨВХӨН нууц үг сэргээвэл оршин суугч шинэ
-    // дугаараараа нэвтэрч чадахгүй, хуучнаараа орсон ч байраа олохгүй болно.
+  // Холбоотой бүртгэл энэ утасных биш бол (дарга утсыг сольсон) — ХУУЧИН бүртгэлийг шинэ дугаар руу
+  // нэрлэж шилжүүлэхгүй: эзэн солигдсон бол тэр өөр хүний бүртгэл (ICTown 2-1-1603, 2026-12-08).
+  // Шинэ дугаарын бүртгэлийг олж (эсвэл үүсгэж) мөрийг түүнд холбоно.
+  if (authUserId) {
     const { data: linked } = await supabaseAdmin.auth.admin.getUserById(authUserId);
-    const linkedEmail = linked?.user?.email || '';
+    if ((linked?.user?.email || '').toLowerCase() !== email) authUserId = null;
+  }
 
-    if (linkedEmail && linkedEmail !== email) {
-      // Бүртгэлийг шинэ дугаар руу ШИЛЖҮҮЛНЭ (түүх нь хэвээр үлдэнэ).
-      const { error: moveErr } = await supabaseAdmin.auth.admin.updateUserById(authUserId, {
+  if (!authUserId) {
+    authUserId = await findAuthUserIdByEmail(email);
+    if (!authUserId) {
+      const { data: created, error: createErr } = await supabaseAdmin.auth.admin.createUser({
         email,
         password: phone,
+        email_confirm: true,
         user_metadata: { name: resident.name, phone },
       });
-      if (moveErr) {
-        // Шинэ дугаар өөр бүртгэлд аль хэдийн эзэмшигдсэн бол түүн рүү холбоно.
-        const { data: list } = await supabaseAdmin.auth.admin.listUsers({ page: 1, perPage: 1000 });
-        const taken = (list?.users || []).find((u) => u.email === email);
-        if (!taken) {
-          console.error('[residents/reset-password moveUser]', moveErr.message);
-          return NextResponse.json(
-            { error: 'Нэвтрэх бүртгэлийг шинэ дугаар руу шилжүүлж чадсангүй' },
-            { status: 500 },
-          );
-        }
-        await supabaseAdmin.auth.admin.updateUserById(taken.id, {
-          password: phone,
-          user_metadata: { name: resident.name, phone },
-        });
-        authUserId = taken.id;
-        await supabaseAdmin.from('residents').update({ auth_user_id: authUserId }).eq('id', resident.id);
+      if (!created?.user?.id) {
+        console.error('[residents/reset-password createUser]', createErr?.message);
+        return NextResponse.json({ error: 'Нэвтрэх бүртгэл үүсгэж чадсангүй' }, { status: 500 });
       }
-    } else {
-      const { error: updErr } = await supabaseAdmin.auth.admin.updateUserById(authUserId, {
-        password: phone,
-        user_metadata: { name: resident.name, phone },
-      });
-      if (updErr) {
-        console.error('[residents/reset-password updateUser]', updErr.message);
-        return NextResponse.json({ error: 'Нууц үгийг сэргээж чадсангүй' }, { status: 500 });
-      }
+      authUserId = created.user.id;
     }
+    const { error: linkErr } = await supabaseAdmin.from('residents').update({ auth_user_id: authUserId }).eq('id', resident.id);
+    if (linkErr) {
+      console.error('[residents/reset-password link]', linkErr.message);
+      return NextResponse.json({ error: 'Нэвтрэх бүртгэлийг айлтай холбож чадсангүй' }, { status: 500 });
+    }
+  }
+
+  // Хайлт нь user_metadata.phone-оор ч явдаг тул түүнийг заавал шинэчилнэ.
+  // ban хийгдсэн бүртгэлийг дарга сэргээвэл нээнэ.
+  const { error: updErr } = await supabaseAdmin.auth.admin.updateUserById(authUserId, {
+    password: phone,
+    user_metadata: { name: resident.name, phone },
+    ban_duration: 'none',
+  });
+  if (updErr) {
+    console.error('[residents/reset-password updateUser]', updErr.message);
+    return NextResponse.json({ error: 'Нууц үгийг сэргээж чадсангүй' }, { status: 500 });
   }
 
   console.log(`[reset-password] admin=${auth.userId} resident=${resident.id} sokh=${resident.sokh_id}`);

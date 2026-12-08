@@ -422,14 +422,45 @@ export default function AdminResidents() {
     if (editId && focusId === editId) setPathApt(payload.apartment);
     await fetchResidents();
 
-    if (phoneChanged) {
-      alert(
-        `${payload.apartment} тоотын утас солигдлоо.\n\n` +
-        `⚠️ Одоо тэр айлын мөрөн дээрх "Нууц үг сэргээх" товчийг ЗААВАЛ дарна уу.\n\n` +
-        `Түүнийг дарж байж нэвтрэх эрх нь шинэ дугаар руу шилжинэ. Эс бөгөөс\n` +
-        `тэр айл шинэ ч, хуучин ч дугаараараа нэвтэрч чадахгүй болно.`
-      );
+    // Шинэ айл утастай нэмэгдвэл ч тэр дугаараар аль хэдийн бүртгүүлсэн хүнийг холбоно
+    if (savedId && (phoneChanged || (!editId && payload.phone))) {
+      const msg = await relinkPhones([savedId]);
+      if (msg) alert(msg);
     }
+  };
+
+  // Утас солигдсон айлуудыг шинэ дугаарын нэвтрэх бүртгэлтэй холбоно. Даргад харуулах тайлбар буцаана.
+  const relinkPhones = async (ids: number[]): Promise<string> => {
+    if (!ids.length) return '';
+    type R = { id: number; unit: string; status: string; otherResidentIds?: number[] };
+    let results: R[] = [];
+    try {
+      const res = await fetch('/api/admin/residents/relink', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ residentIds: ids }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) return `⚠️ Нэвтрэх бүртгэлийг шинэ дугаарт холбож чадсангүй: ${j.error || res.status}.\nТэр айлын «Нууц үг сэргээх» товчийг дарна уу.`;
+      results = j.results || [];
+    } catch {
+      return '⚠️ Сервертэй холбогдож чадсангүй — нэвтрэх бүртгэл шинэ дугаарт холбогдоогүй. «Нууц үг сэргээх» дарна уу.';
+    }
+    await fetchResidents();
+    const linked = results.filter(r => r.status === 'linked');
+    const unlinked = results.filter(r => r.status === 'unlinked');
+    const failed = results.filter(r => r.status === 'error');
+    const lines: string[] = [];
+    if (linked.length) {
+      lines.push(`✅ ${linked.map(r => r.unit).join(', ')} — шинэ дугаараар бүртгүүлсэн хүний аппад холбогдлоо. Тэр өөрийн нууц үгээрээ нэвтэрнэ.`);
+      const multi = linked.filter(r => r.otherResidentIds?.length);
+      if (multi.length) lines.push(`ℹ️ ${multi.map(r => r.unit).join(', ')}: энэ дугаар өөр тоотод ч холбоотой байна — давхар мөр бол устгана уу.`);
+    }
+    if (unlinked.length) {
+      lines.push(`🔓 ${unlinked.map(r => r.unit).join(', ')} — хуучин хүний нэвтрэх эрхийг салгалаа. Шинэ дугаараар апп-д бүртгэл алга:\n` +
+        `оршин суугч апп-аас тоотоо сонгож бүртгүүлэхэд шууд холбогдоно, эсвэл «Нууц үг сэргээх» дарж түр нууц үг (= утас) өгнө үү.`);
+    }
+    if (failed.length) lines.push(`⚠️ ${failed.map(r => r.unit).join(', ')} — холбож чадсангүй, «Нууц үг сэргээх» дарна уу.`);
+    return lines.length ? `Утас солигдлоо.\n\n${lines.join('\n\n')}` : '';
   };
 
   // Өөрөө бүртгүүлсэн айлыг дарга баталгаажуулна — үүний дараа тоо/дүнд орно

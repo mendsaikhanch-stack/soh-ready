@@ -10,6 +10,7 @@ import { num, parseDate, HEADER_SCAN_ROWS, localDay } from '@/app/lib/finance/st
 import ExpenseImport from './ExpenseImport';
 import { readStatementFile, STATEMENT_ACCEPT } from '@/app/lib/finance/statement-file';
 import { INCOME_CATEGORIES, guessIncomeCategory } from '@/app/lib/finance/expense-categories';
+import { payerKey, payerNameWords } from '@/app/lib/payments/payer-key';
 
 const getIncomeLabel = (c: string) => INCOME_CATEGORIES.find(x => x.value === c)?.label || 'Бусад орлого';
 
@@ -39,7 +40,8 @@ interface ParsedRow {
   payer: string;
   externalRef: string;
   resident: Resident | null;
-  matchedBy: 'code' | 'apartment' | 'memo' | 'manual' | null;
+  /** payer = илгээгчийн данснаас (өмнө нь энэ данснаас ирсэн төлбөрийг дарга энэ айлд оноосон) */
+  matchedBy: 'code' | 'apartment' | 'memo' | 'manual' | 'payer' | null;
   /** Тоот нь олон блок/байранд давхцсан үед (жнь 2-1 602 ба 5-1 602) — автоматаар оноохгүй, админ сонгоно */
   candidates: Resident[];
   duplicate: boolean;
@@ -144,6 +146,8 @@ export default function AdminEBilling() {
   // rowNo → бусад орлогын ангилал ('' = айлын төлбөр, бусад орлого биш)
   const [otherInc, setOtherInc] = useState<Record<number, string>>({});
   const [priorPays, setPriorPays] = useState<PriorPay[]>([]);
+  /** Суралцсан илгээгч → айл (`resident_payer_links`). Тоотгүй QR гүйлгээг илгээгчийн дансаар таньна. */
+  const [payerLinks, setPayerLinks] = useState<Map<string, { resident_id: number; ambiguous: boolean }>>(new Map());
   /** «Энэ өөр төлбөр» — мэдэгдэлтэй таарсан ч дарга бүртгэхийг сонгосон мөрүүд */
   const [forceNew, setForceNew] = useState<Set<number>>(new Set());
   /** Нэг гүйлгээг хэдэн айлд хуваах (эх мөрийн дугаар → тоо). 1 = хуваахгүй */
@@ -172,6 +176,15 @@ export default function AdminEBilling() {
     setResidents(rows);
     const o = org as unknown as { monthly_fee?: number } | null;
     setOrgFee(Number(o?.monthly_fee) || 0);
+
+    // Илгээгчийн данс → айл. Миграц ажиллаагүй / алдаа гарвал хоосон — тулгалт өмнөх шигээ.
+    fetch('/api/admin/payer-links').then(r => r.ok ? r.json() : null).then(j => {
+      const m = new Map<string, { resident_id: number; ambiguous: boolean }>();
+      for (const l of (j?.links || []) as { payer_key: string; resident_id: number; ambiguous: boolean }[]) {
+        m.set(l.payer_key, { resident_id: Number(l.resident_id), ambiguous: !!l.ambiguous });
+      }
+      setPayerLinks(m);
+    }).catch(() => {});
 
     // PostgREST ≤1000 мөр буцаадаг тул хуудаслан уншина
     const inv: typeof invRows = [];
@@ -377,6 +390,12 @@ export default function AdminEBilling() {
       // Нэг тоотод өөрөө бүртгүүлсэн (pending) давхар мөр байж болно — баталгаажсаныг нь сонгоно
       const uk = `${normB(r.building)}|${apt}`;
       if (r.building && (!byUnit.has(uk) || byUnit.get(uk)!.pending_claim)) byUnit.set(uk, r);
+    }
+    // Илгээгчийн нэрээр санал болгох: нэрийн үг (≥4 үсэг) → тэр үгтэй айлууд
+    const residentById = new Map(residents.filter(x => !x.pending_claim).map(r => [r.id, r]));
+    const byNameWord = new Map<string, Resident[]>();
+    for (const r of residentById.values()) {
+      for (const w of new Set(payerNameWords(r.name))) byNameWord.set(w, [...(byNameWord.get(w) || []), r]);
     }
     // Тоот «04» ба «4» хоёрыг ижил гэж үзнэ
     const unitGet = (b: string, apt: string) => byUnit.get(`${b}|${apt}`) || byUnit.get(`${b}|${String(parseInt(apt, 10))}`);
@@ -611,6 +630,29 @@ export default function AdminEBilling() {
           }
         }
       }
+      // Илгээгчийн данс / нэр (QR-аар төлсөн «QPAY … КЮ-ПЕЙ ДАНС» гэх мэт тоотгүй гүйлгээ).
+      // Даргын засвар, хуваалт, утгаас танигдсан айлыг ХЭЗЭЭ Ч дарахгүй.
+      let payerHint = '';
+      if (!resident && !fix && !v.split) {
+        const pk = payerKey(payer);
+        const link = pk ? payerLinks.get(pk.key) : undefined;
+        const linked = link && !link.ambiguous ? residentById.get(link.resident_id) : undefined;
+        const unitOf = (r: Resident) => [r.building, r.apartment].filter(Boolean).join(' ');
+        if (linked && pk!.kind === 'acc' && (!candidates.length || candidates.some(c => c.id === linked.id))) {
+          // Данс нь өмнө нь зөвхөн энэ айлд оноогдсон — автоматаар (утганд олон байрын тоот байвал тэдгээрийн нэг бол)
+          resident = linked; matchedBy = 'payer'; candidates = [];
+        } else if (linked && !candidates.length) {
+          candidates = [linked];
+          payerHint = `Энэ илгээгчээс өмнө ${unitOf(linked)} айлд бүртгэсэн — шалгаад сонгоно уу`;
+        } else if (!candidates.length) {
+          const hits = new Map<number, Resident>();
+          for (const w of payerNameWords(payer)) for (const r of byNameWord.get(w) || []) hits.set(r.id, r);
+          if (hits.size >= 1 && hits.size <= 3) {
+            candidates = [...hits.values()];
+            payerHint = `Илгээгчийн нэр ${candidates.map(r => `${unitOf(r)} (${r.name})`).join(', ')}-тэй таарч байна — шалгаад сонгоно уу`;
+          }
+        }
+      }
       // Давхцсан тоотыг админ гараар сонгосон бол
       if (!resident && candidates.length && picks[rowNo]) {
         resident = candidates.find(r => r.id === picks[rowNo]) || null;
@@ -683,6 +725,8 @@ export default function AdminEBilling() {
           reason = candidates.length
             ? `«${fix}» тоот олон байр/блокт байна — айлаа сонгоно уу`
             : `«${fix}» гэсэн байр/тоот бүртгэлд олдсонгүй`;
+        } else if (payerHint) {
+          reason = payerHint;
         } else if (/зогсоол|гараж|граж|garaj|graj|garage|parking|түрээс/i.test(memo)) {
           reason = `Зогсоол / гараж / түрээсийн төлбөр бололтой (СӨХ-ийн хураамж биш байж магадгүй) — айл бол байр, тоотыг бичнэ үү`;
         } else if (candidates.length) {
@@ -776,9 +820,11 @@ export default function AdminEBilling() {
             rows: chunk.map(p => ({
               key: p.rowNo, resident_id: p.resident!.id, amount: p.amount, paid_at: p.paidAt,
               external_ref: p.externalRef,
+              payer: p.split ? null : p.payer || null,
               description: p.split
                 ? `${p.memo} (${p.split.isPos ? 'ПОС' : 'хуваалт'} ${p.split.part}/${p.split.n})`
-                : p.memo || (p.matchedBy === 'manual' ? `Банкны хуулга (гараар: ${fixes[p.rowNo] || 'сонгосон'})` : 'Банкны и-биллинг'),
+                : p.memo || (p.matchedBy === 'manual' ? `Банкны хуулга (гараар: ${fixes[p.rowNo] || 'сонгосон'})`
+                  : p.matchedBy === 'payer' ? `Банкны хуулга (илгээгч: ${p.payer})` : 'Банкны и-биллинг'),
             })),
           }),
         });
@@ -813,6 +859,17 @@ export default function AdminEBilling() {
     }
     for (const [id, c] of learn) {
       await adminFrom('residents').update({ bank_customer_code: c }).eq('id', id);
+    }
+
+    // «Өмнө бүртгэгдсэн» мөрүүдийн илгээгчийг ч суралцана — хуучин хуулгыг дахин оруулахад
+    // QR-аар төлдөг айлуудын данс танигдаж эхэлнэ. (Шинээр бүртгэснийг сервер өөрөө суралцсан.)
+    const learnDup = parsed.filter(p => p.duplicate && p.resident && !p.split && p.payer)
+      .map(p => ({ payer: p.payer, resident_id: p.resident!.id }));
+    if (learnDup.length) {
+      await fetch('/api/admin/payer-links', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: learnDup }),
+      }).catch(() => {});
     }
 
     // Бусад орлого → budget_items (type='income'). external_ref нь төлбөрийнхтэй ижил хэлбэр тул
@@ -1043,6 +1100,7 @@ export default function AdminEBilling() {
                     <p className="text-xs mt-1 leading-5">
                       🏦 и-биллинг код <b>{matched.filter(p => p.matchedBy === 'code' && p.bankCode).length}</b><br />
                       шилжүүлэг · утгаас <b>{matched.filter(p => p.matchedBy === 'memo').length}</b>
+                      {matched.some(p => p.matchedBy === 'payer') && <> · илгээгчээр <b>{matched.filter(p => p.matchedBy === 'payer').length}</b></>}
                       {matched.some(p => p.matchedBy === 'manual') && <> · гараар <b>{matched.filter(p => p.matchedBy === 'manual').length}</b></>}
                     </p>
                   </div>
@@ -1171,6 +1229,10 @@ export default function AdminEBilling() {
                                       {p.matchedBy === 'memo' && (
                                         <span className="ml-1 text-[10px] px-1.5 rounded bg-blue-50 text-blue-600"
                                           title="Өөр банк / сувгаар шилжүүлсэн — гүйлгээний утган дахь байр, тоотоор таньсан">шилжүүлэг · утгаас</span>
+                                      )}
+                                      {p.matchedBy === 'payer' && (
+                                        <span className="ml-1 text-[10px] px-1.5 rounded bg-indigo-50 text-indigo-700"
+                                          title="Утгад тоот алга — энэ данснаас ирсэн төлбөрийг өмнө нь энэ айлд бүртгэсэн тул илгээгчээр таньсан">илгээгчийн данс</span>
                                       )}
                                       {p.matchedBy === 'manual' && <span className="ml-1 text-[10px] text-purple-600">гараар</span>}
                                       {forceNew.has(p.rowNo) && (

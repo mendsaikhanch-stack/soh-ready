@@ -3,8 +3,9 @@ import { supabaseAdmin } from '@/app/lib/supabase-admin';
 import { checkAnyAuth } from '@/app/lib/session-token';
 import { DEMO_READONLY_MESSAGE } from '@/app/lib/demo-admin';
 import { writeAllocatedPayment } from '@/app/lib/payments/allocate';
+import { learnPayerLinks } from '@/app/lib/payments/payer-links';
 
-// POST /api/admin/payments/import { rows: [{ key, resident_id, amount, description, paid_at, external_ref }] }
+// POST /api/admin/payments/import { rows: [{ key, resident_id, amount, description, paid_at, external_ref, payer? }] }
 // «И-биллинг ▸ хуулга оруулах» — банкны хуулгын мөрүүдийг төлбөр болгож бичнэ.
 //
 // Яагаад сервер дээр: өмнө нь клиентээс payments-д invoice_id-гүй мөр нэмдэг байсан тул
@@ -27,6 +28,8 @@ interface InRow {
   description: string;
   paid_at: string | null;
   external_ref: string;
+  /** Хуулгын «Мөнгө илгээгч / Харьцсан данс» — бүртгэгдсэн бол айлтай нь холбож суралцана */
+  payer?: string | null;
 }
 
 export async function POST(req: NextRequest) {
@@ -54,6 +57,7 @@ export async function POST(req: NextRequest) {
 
   const results: { key: number; ok: boolean; error?: string; applied?: number; advance?: number }[] = [];
   const debtDelta = new Map<number, number>();
+  const learned: { payer: string | null | undefined; residentId: number }[] = [];
 
   for (const r of rows) {
     const residentId = Number(r.resident_id);
@@ -71,6 +75,7 @@ export async function POST(req: NextRequest) {
       });
       existing.add(ref);
       debtDelta.set(residentId, (debtDelta.get(residentId) || 0) + amount);
+      if (r.payer) learned.push({ payer: String(r.payer).slice(0, 200), residentId });
       results.push({ key: r.key, ok: true, applied: out.applied.filter(x => x.invoice_id).length, advance: out.advance });
     } catch (e) {
       const msg = (e as Error).message || '';
@@ -88,6 +93,9 @@ export async function POST(req: NextRequest) {
     const { error } = await supabaseAdmin.from('residents').update({ debt: Math.max(0, cur - total) }).eq('id', id);
     if (error) debtFailed++;
   }
+
+  // Илгээгчийн данс → айл (дараагийн хуулгад тоотгүй QR гүйлгээг таних). Унавал импортод нөлөөлөхгүй.
+  try { await learnPayerLinks(sokhId, learned); } catch (e) { console.error('[payments/import learn]', (e as Error).message); }
 
   return NextResponse.json({ results, debtFailed });
 }
