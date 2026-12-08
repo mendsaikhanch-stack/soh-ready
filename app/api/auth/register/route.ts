@@ -223,6 +223,8 @@ export async function POST(req: NextRequest) {
     let resident: { id: number } | null = null;
     let claimedExisting = false;
     let pending = false;
+    let occupiedUnit = false;
+    let occupiedBuilding: string | null = null;
 
     if (sokh_id && cleanUnit) {
       const { data: matches } = await supabaseAdmin
@@ -263,15 +265,21 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      // Тоот өөр хүний бүртгэлтэй холбоотой (эзэн солигдсон, гэр бүлийн өөр гишүүн…). Өмнө нь энэ хүнийг
+      // ЯМАР Ч мөргүй орхидог байсан тул нэвтэрсэн ч айл, нэхэмжлэх харагдахгүй, дарга ч мэддэггүй байв
+      // (ICTown 2-1-1603, 2026-12-08). Одоо хүлээгдэж буй (pending_claim) мөр үүсгэнэ: нэхэмжлэх, тайланд
+      // орохгүй (давхар нэхэмжлэх үүсэхгүй), дарга «Баталгаажуулах»-аас тоотыг энэ хүнд шилжүүлж болно.
       if (!resident && unitMatches.length >= 1) {
-        const existingRow = unitMatches[unitMatches.length - 1];
-        resident = { id: existingRow.id as number };
-        claimedExisting = true;
+        occupiedUnit = true;
+        // Байр бичээгүй ч тоот ганц байранд л байвал түүний байрыг авна (дарга шилжүүлэхэд тулгана)
+        if (!cleanBuilding && unitMatches.length === 1) occupiedBuilding = unitMatches[0].building || null;
       }
     }
 
     if (!resident) {
-      if (sokh_id) {
+      if (occupiedUnit) {
+        pending = true;
+      } else if (sokh_id) {
         const { data: darga } = await supabaseAdmin
           .from('admin_users')
           .select('id')
@@ -287,7 +295,7 @@ export async function POST(req: NextRequest) {
           name: name.trim(),
           phone: cleanPhone,
           apartment: cleanUnit || apartment || '',
-          building: cleanBuilding || null,
+          building: cleanBuilding || occupiedBuilding,
           debt: 0,
           sokh_id,
           auth_user_id: authUserId,

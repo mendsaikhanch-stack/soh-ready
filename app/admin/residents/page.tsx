@@ -28,6 +28,7 @@ interface Resident {
   pending_claim: boolean;
   unit_kind: string | null;
   bank_customer_code: string | null;
+  auth_user_id?: string | null;
 }
 
 const emptyForm = { name: '', apartment: '', phone: '', debt: '0', area_sqm: '0', building: '', resident_type: '', monthly_fee: '', unit_kind: 'household', bank_customer_code: '', council: '' };
@@ -470,9 +471,29 @@ export default function AdminResidents() {
     const same = residents.filter(x => x.id !== r.id && !x.pending_claim
       && norm(x.apartment) === norm(r.apartment) && norm(x.building || '') === norm(r.building || ''));
     if (same.length) {
-      alert(
-        `${[r.building, r.apartment].filter(Boolean).join('-')} тоот аль хэдийн бүртгэлтэй байна` +
-        ` (${same.map(x => `${x.name}, ${x.phone || 'утасгүй'}`).join('; ')}).\n\n` +
+      const unit = [r.building, r.apartment].filter(Boolean).join('-');
+      const who = same.map(x => `${x.name}, ${x.phone || 'утасгүй'}`).join('; ');
+      // Эзэн / оршин суугч солигдсон бол тоотыг (нэхэмжлэх, төлбөр, өртэй нь) энэ хүнд шилжүүлнэ.
+      // Нэг тоотод ганц үндсэн мөр байвал л — олон бол юу болохыг дарга эхлээд цэгцэлнэ.
+      if (same.length === 1 && r.auth_user_id && confirm(
+        `${unit} тоот аль хэдийн бүртгэлтэй: ${who}.\n\n` +
+        `${r.name} (${r.phone || 'утасгүй'}) энэ тоотын ШИНЭ эзэн / оршин суугч мөн үү?\n\n` +
+        `OK — тоотыг ${r.name}-д шилжүүлнэ: нэхэмжлэх, төлбөр, өр нь хэвээр үлдэж, апп-д түүний нэрээр харагдана.\n` +
+        `Өмнөх хүн (${same[0].name}) энэ тоотоор нэвтрэх эрхгүй болно. Энэ хүлээгдэж буй мөр устгагдана.\n\n` +
+        `Цуцлах — юу ч өөрчлөхгүй (өөр тоот бол «Засах»-аар байр/тоотыг нь засна уу).`
+      )) {
+        const res = await fetch('/api/admin/residents/transfer-claim', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pendingId: r.id }),
+        }).catch(() => null);
+        const j = res ? await res.json().catch(() => ({})) : {};
+        if (!res?.ok) { alert(`Шилжүүлж чадсангүй: ${j.error || 'сервертэй холбогдсонгүй'}`); return; }
+        alert(`✅ ${j.unit} тоот одоо ${r.name}-ийнх. Тэр өөрийн утас, нууц үгээрээ нэвтэрч нэхэмжлэхээ харна.`);
+        await fetchResidents();
+        return;
+      }
+      if (same.length > 1 || !r.auth_user_id) alert(
+        `${unit} тоот аль хэдийн бүртгэлтэй байна (${who}).\n\n` +
         `Баталгаажуулбал нэг тоот ХОЁР айл болж давхар нэхэмжлэгдэнэ, төлбөр аль нэгд нь л орно.\n` +
         `Хэрэв өөр тоот бол «Засах»-аар байр/тоотыг нь зөв болгоод баталгаажуулна уу.\n` +
         `Хэрэв ижил айлын гишүүн бол энэ мөрийг баталгаажуулалгүй үлдээнэ үү (нэхэмжлэх үндсэн мөрд очно).`
