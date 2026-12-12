@@ -32,11 +32,20 @@ interface QueryResult<T = Row> {
   count?: number;
 }
 
+// Даргын панел (/admin) дээрээс явсан хүсэлтийг сервер ЗӨВХӨН admin сешнээр
+// шийднэ. Эс бөгөөс ижил хөтчид superadmin cookie байвал түүнийг нь сонгож,
+// СӨХ-ийн хязгаарлалтгүйгээр өөр СӨХ-ийн өгөгдөл уншиж/бичих боломжтой болдог.
+function scopeHeader(): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  const p = window.location.pathname;
+  return p === '/admin' || p.startsWith('/admin/') ? { 'x-admin-scope': 'admin' } : {};
+}
+
 async function adminQuery(table: string, action: string, params?: QueryParams): Promise<QueryResult> {
   try {
     const res = await fetch('/api/admin/db', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...scopeHeader() },
       body: JSON.stringify({ table, action, params }),
     });
     const result = await res.json();

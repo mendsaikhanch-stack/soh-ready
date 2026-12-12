@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase-admin';
-import { getAuthRole, type AuthRole } from '@/app/lib/session-token';
+import { checkAuth, getAuthRole, type AuthRole } from '@/app/lib/session-token';
 import { adminDbLimiter } from '@/app/lib/rate-limit';
 import { DEMO_READONLY_MESSAGE } from '@/app/lib/demo-admin';
 
@@ -284,7 +284,15 @@ async function enforceTenantScope(
 
 // Admin DB proxy — service_role key ашиглан зөвшөөрөгдсөн хүснэгт дээр DB операц хийнэ
 export async function POST(request: NextRequest) {
-  const auth = await getAuthRole();
+  // /admin панелаас ирсэн бол superadmin cookie байсан ч admin сешний СӨХ-өөр
+  // хязгаарлана (app/lib/admin-db.ts). Энэ толгой нь эрхийг зөвхөн НАРИЙСГАНА.
+  let auth: Awaited<ReturnType<typeof getAuthRole>>;
+  if (request.headers.get('x-admin-scope') === 'admin') {
+    const a = await checkAuth('admin');
+    auth = a.valid ? { role: 'admin', userId: a.userId, sokhId: a.sokhId, demo: a.demo } : null;
+  } else {
+    auth = await getAuthRole();
+  }
   if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }

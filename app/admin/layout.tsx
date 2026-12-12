@@ -7,6 +7,7 @@ import PWAInstallPrompt from '@/app/components/PWAInstallPrompt';
 import { isBankSmsEnabled } from '@/app/lib/bank-sms/enabled';
 import { isWorkPlanEnabled } from '@/app/lib/work-plan/shared';
 import { supabase } from '@/app/lib/supabase';
+import { clearAdminSokhIdCache } from '@/app/lib/admin-config';
 import Image from 'next/image';
 import { DEMO_BLOCKED_PREFIXES } from '@/app/lib/demo-admin';
 
@@ -88,19 +89,40 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
   useEffect(() => {
     checkAuth();
-    const fetchOrg = async () => {
-      const { data } = await supabase
-        .from('sokh_organizations')
-        .select('name, logo_url')
-        .limit(1)
-        .single();
-      if (data) {
+  }, []);
+
+  // Нэвтэрсэн СӨХ-ийн нэр, лого. Өмнө нь шүүлтүүргүй .limit(1) байсан тул
+  // баазын ЭХНИЙ СӨХ-ийн (өөр СӨХ) нэрийг авдаг байв.
+  useEffect(() => {
+    if (!authed || !sokhId) return;
+    let alive = true;
+    supabase
+      .from('sokh_organizations')
+      .select('name, logo_url')
+      .eq('id', sokhId)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (!alive || !data) return;
         setOrgLogo(data.logo_url || null);
         setOrgName(data.name || '');
-      }
+      });
+    return () => { alive = false; };
+  }, [authed, sokhId]);
+
+  // Өөр таб дээр өөр СӨХ-өөр нэвтэрсэн бол (cookie нь бүх табд нэг) энэ таб
+  // хуучин СӨХ-ийн өгөгдөлтэй үлдэнэ. Таб руу буцаж ирэхэд шалгаад дахин ачаална.
+  useEffect(() => {
+    if (!authed || !sokhId) return;
+    const onVisible = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const data = await (await fetch('/api/auth/check?type=admin')).json();
+        if (data.authenticated === true && Number(data.sokhId) !== sokhId) window.location.reload();
+      } catch { /* сүлжээгүй — дараагийн удаа шалгана */ }
     };
-    fetchOrg();
-  }, []);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [authed, sokhId]);
 
   const checkAuth = async () => {
     try {
@@ -130,11 +152,11 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       const data = await res.json();
 
       if (res.ok && data.success) {
-        setAuthed(true);
-        setIsDemo(data.demo === true);
-        setSokhId(Number(data.sokhId) || 0);
-        setUsername('');
-        setPassword('');
+        // Бүтэн дахин ачаална: өмнөх СӨХ-ийн санах ойд үлдсэн дугаар, өгөгдөл
+        // шинэ СӨХ-ийн дэлгэцэд холилдох ёсгүй (Сэргэлэн ↔ ICTown, 2026-12-12).
+        clearAdminSokhIdCache();
+        window.location.reload();
+        return;
       } else {
         setError(data.error || 'Нэвтрэх нэр эсвэл нууц үг буруу');
       }
@@ -151,10 +173,8 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'admin' }),
     });
-    setAuthed(false);
-    setIsDemo(false);
-    setUsername('');
-    setPassword('');
+    clearAdminSokhIdCache();
+    window.location.reload();
   };
 
   // Демо эрхэд нээгдэхгүй цэсийг харуулахгүй — дарахад л буцаагдана
@@ -248,6 +268,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           ) : (
             <>
               <HotolLogo size={84} textColor="text-white" />
+              {orgName && <p className="text-sm font-bold text-white mt-1 truncate">{orgName}</p>}
               <p className="text-xs text-gray-400 mt-1">Удирдлагын панел</p>
             </>
           )}

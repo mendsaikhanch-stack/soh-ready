@@ -29,12 +29,13 @@ export default function AdminDemoPage() {
         setStage('error');
         return;
       }
-      router.replace('/admin');
+      // Бүтэн ачаална — өмнө нь нэвтэрсэн СӨХ-ийн санах ой демод үлдэх ёсгүй
+      window.location.replace('/admin');
     } catch {
       setError('Сервертэй холбогдож чадсангүй');
       setStage('error');
     }
-  }, [router]);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;

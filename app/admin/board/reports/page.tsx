@@ -48,7 +48,7 @@ export default function AdminBoardReportsPage() {
         fetch('/api/admin/board-reports'),
         fetch('/api/admin/db', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-admin-scope': 'admin' },
           body: JSON.stringify({ table: 'board_members', action: 'select', params: { select: 'id', count: true } }),
         }),
       ]);
