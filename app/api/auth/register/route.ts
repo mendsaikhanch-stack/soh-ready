@@ -33,6 +33,11 @@ function normUnit(v: unknown): string {
 
 const ROSTER_MIN = 10;
 
+// Нэг тоотод НЭГ л аппын бүртгэл зөвшөөрөх СӨХ-үүд (хэрэглэгч 2026-12-12: зөвхөн ICTown #2694).
+// Тоот аль хэдийн хэн нэгний бүртгэлтэй холбоотой бол шинэ хүнийг бүртгэхгүй (pending_claim мөр ч
+// үүсгэхгүй), СӨХ-өөс лавлахыг зөвлөж утсыг нь өгнө. Бусад СӨХ хуучин хэвээр: хүлээгдэж буй мөр үүснэ.
+const ONE_ACCOUNT_PER_UNIT = new Set<number>([2694]);
+
 async function loadRoster(sokhId: number): Promise<{ building: string | null; apartment: string | null }[]> {
   const out: { building: string | null; apartment: string | null }[] = [];
   for (let from = 0; ; from += 1000) {
@@ -92,7 +97,7 @@ export async function POST(req: NextRequest) {
       }
       const { data: org } = await supabaseAdmin
         .from('sokh_organizations')
-        .select('id')
+        .select('id, phone')
         .eq('id', sokh_id)
         .single();
       if (!org) {
@@ -126,6 +131,31 @@ export async function POST(req: NextRequest) {
           }, { status: 400 });
         }
         rosterUnit = String(hit.apartment);
+      }
+
+      if (ONE_ACCOUNT_PER_UNIT.has(sokh_id) && normUnit(unit)) {
+        const { data: linkedRows, error: occErr } = await supabaseAdmin
+          .from('residents')
+          .select('building, apartment, phone, auth_user_id')
+          .eq('sokh_id', sokh_id)
+          .not('auth_user_id', 'is', null);
+        if (occErr) {
+          console.error('[register] occupied check', occErr.message);
+          return NextResponse.json({ error: 'Серверийн алдаа' }, { status: 500 });
+        }
+        const wantUnit = normUnit(unit);
+        const wantBldg = building ? normBuilding(building) : '';
+        const holders = (linkedRows || []).filter((r) =>
+          normUnit(r.apartment) === wantUnit && (!wantBldg || normBuilding(r.building) === wantBldg));
+        // Өөрийнх нь утсаар бүртгэлтэй бол доорх «Энэ утасны дугаар бүртгэлтэй байна» хариу илүү тохирно
+        if (holders.length && !holders.some((r) => String(r.phone || '').trim() === cleanPhone)) {
+          const sokhPhone = String(org.phone || '').trim();
+          return NextResponse.json({
+            error: `Энэ тоотод өөр хүн аль хэдийн бүртгүүлсэн байна. Нэг тоотод нэг л бүртгэл нээгдэнэ. Та энэ тоотын эзэн, оршин суугч бол СӨХ-өөсөө лавлана уу${sokhPhone ? `: ${sokhPhone}` : '.'}`,
+            code: 'unit_occupied',
+            sokh_phone: sokhPhone || null,
+          }, { status: 409 });
+        }
       }
     } else if (sokh_name) {
       if (typeof sokh_name !== 'string' || sokh_name.trim().length < 2 || sokh_name.trim().length > 100) {
