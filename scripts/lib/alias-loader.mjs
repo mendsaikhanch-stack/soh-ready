@@ -34,5 +34,8 @@ export async function resolve(specifier, context, next) {
     if (hit) return next(hit.href, context);
   }
 
+  // `next/server`, `next/headers` — next багц exports-гүй тул Node ESM-д .js өргөтгөл хэрэгтэй
+  if (/^next\/[a-z-]+$/.test(specifier)) return next(`${specifier}.js`, context);
+
   return next(specifier, context);
 }

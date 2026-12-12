@@ -38,6 +38,14 @@ const ROSTER_MIN = 10;
 // үүсгэхгүй), СӨХ-өөс лавлахыг зөвлөж утсыг нь өгнө. Бусад СӨХ хуучин хэвээр: хүлээгдэж буй мөр үүснэ.
 const ONE_ACCOUNT_PER_UNIT = new Set<number>([2694]);
 
+function unitOccupiedResponse(sokhPhone: string) {
+  return NextResponse.json({
+    error: `Энэ тоотод өөр хүн аль хэдийн бүртгүүлсэн байна. Нэг тоотод нэг л бүртгэл нээгдэнэ. Та энэ тоотын эзэн, оршин суугч бол СӨХ-өөсөө лавлана уу${sokhPhone ? `: ${sokhPhone}` : '.'}`,
+    code: 'unit_occupied',
+    sokh_phone: sokhPhone || null,
+  }, { status: 409 });
+}
+
 async function loadRoster(sokhId: number): Promise<{ building: string | null; apartment: string | null }[]> {
   const out: { building: string | null; apartment: string | null }[] = [];
   for (let from = 0; ; from += 1000) {
@@ -90,6 +98,7 @@ export async function POST(req: NextRequest) {
 
     const cleanPhone = phone.trim();
     let rosterUnit: string | null = null;
+    let sokhPhone = '';
 
     if (sokh_id) {
       if (typeof sokh_id !== 'number' || sokh_id <= 0) {
@@ -147,14 +156,17 @@ export async function POST(req: NextRequest) {
         const wantBldg = building ? normBuilding(building) : '';
         const holders = (linkedRows || []).filter((r) =>
           normUnit(r.apartment) === wantUnit && (!wantBldg || normBuilding(r.building) === wantBldg));
-        // Өөрийнх нь утсаар бүртгэлтэй бол доорх «Энэ утасны дугаар бүртгэлтэй байна» хариу илүү тохирно
-        if (holders.length && !holders.some((r) => String(r.phone || '').trim() === cleanPhone)) {
-          const sokhPhone = String(org.phone || '').trim();
-          return NextResponse.json({
-            error: `Энэ тоотод өөр хүн аль хэдийн бүртгүүлсэн байна. Нэг тоотод нэг л бүртгэл нээгдэнэ. Та энэ тоотын эзэн, оршин суугч бол СӨХ-өөсөө лавлана уу${sokhPhone ? `: ${sokhPhone}` : '.'}`,
-            code: 'unit_occupied',
-            sokh_phone: sokhPhone || null,
-          }, { status: 409 });
+        sokhPhone = String(org.phone || '').trim();
+        if (holders.length) {
+          // Эзэн нь өөрийн НЭВТРЭХ утсаар дахин бүртгүүлж байвал доорх «Энэ утасны дугаар бүртгэлтэй
+          // байна» хариу илүү тохирно. Мөрийн `phone`-оор тулгаж БОЛОХГҮЙ: даргын жагсаалтын утас
+          // нэвтрэх утаснаас өөр байж болдог (ICTown-д 22 мөр) — тэр дугаараар тойрч гарна.
+          let own = false;
+          for (const h of holders.slice(0, 5)) {
+            const { data: u } = await supabaseAdmin.auth.admin.getUserById(String(h.auth_user_id));
+            if ((u?.user?.email || '').toLowerCase() === `${cleanPhone}@toot.app`) { own = true; break; }
+          }
+          if (!own) return unitOccupiedResponse(sokhPhone);
         }
       }
     } else if (sokh_name) {
@@ -192,6 +204,14 @@ export async function POST(req: NextRequest) {
           error: 'Энэ хороонд бүртгэлтэй СӨХ байна — жагсаалтаас сонгоно уу. Таны СӨХ жагсаалтад байхгүй бол даргаасаа QR код авна уу.',
           code: 'sokh_exists_in_khoroo',
           suggestions: active.map((o) => ({ id: o.id, name: o.name })),
+        }, { status: 409 });
+      }
+      if (dup && ONE_ACCOUNT_PER_UNIT.has(dup.id as number)) {
+        // Нэрээр нь бичиж орвол дээрх байр/тоот/эзэнтэй тоотын шалгалтыг алгасна — жагсаалтаас сонгуулна
+        return NextResponse.json({
+          error: 'Энэ СӨХ бүртгэлтэй байна — жагсаалтаас сонгоод байр, тоотоо оруулна уу.',
+          code: 'sokh_exists_in_khoroo',
+          suggestions: [{ id: dup.id, name: dup.name }],
         }, { status: 409 });
       }
       if (dup) {
@@ -300,6 +320,15 @@ export async function POST(req: NextRequest) {
       // (ICTown 2-1-1603, 2026-12-08). Одоо хүлээгдэж буй (pending_claim) мөр үүсгэнэ: нэхэмжлэх, тайланд
       // орохгүй (давхар нэхэмжлэх үүсэхгүй), дарга «Баталгаажуулах»-аас тоотыг энэ хүнд шилжүүлж болно.
       if (!resident && unitMatches.length >= 1) {
+        if (ONE_ACCOUNT_PER_UNIT.has(sokh_id)) {
+          // Дээрх шалгалтын дараа өөр хүн энэ тоотыг түрүүлж авсан (зэрэг бүртгүүлсэн). Хүлээгдэж буй
+          // мөр үүсгэхгүй; энэ хүсэлтээр дөнгөж үүсгэсэн нэвтрэх бүртгэлийг буцааж устгана.
+          if (authData?.user?.id) {
+            const { error: delErr } = await supabaseAdmin.auth.admin.deleteUser(authData.user.id);
+            if (delErr) console.error('[register] occupied rollback', delErr.message);
+          }
+          return unitOccupiedResponse(sokhPhone);
+        }
         occupiedUnit = true;
         // Байр бичээгүй ч тоот ганц байранд л байвал түүний байрыг авна (дарга шилжүүлэхэд тулгана)
         if (!cleanBuilding && unitMatches.length === 1) occupiedBuilding = unitMatches[0].building || null;
