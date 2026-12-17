@@ -39,13 +39,29 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Нууц үг 8-128 тэмдэгт байна' }, { status: 400 });
   }
 
+  // Аль хэдийн идэвхтэй СӨХ-д хуучин кодоор 2 дахь админ үүсгэхийг хаана
+  const { data: org, error: orgErr } = await supabaseAdmin
+    .from('sokh_organizations')
+    .select('claim_status')
+    .eq('id', sokhId)
+    .maybeSingle();
+  if (orgErr) {
+    console.error('[activate org]', orgErr.code || 'unknown');
+    return NextResponse.json({ error: 'Серверийн алдаа' }, { status: 500 });
+  }
+  if (!org || org.claim_status === 'active') {
+    return NextResponse.json({ error: 'Код буруу эсвэл дууссан' }, { status: 401 });
+  }
+
   // Идэвхтэй token-уудыг авч ирээд код таарахыг шалгана (timing-stable bcrypt compare)
+  // revoked_at: супер админ хүчингүй болгосон код (used_at-аас тусдаа)
   const { data: tokens, error: tokErr } = await supabaseAdmin
     .from('sokh_activation_tokens')
     .select('id, code_hash, expires_at, used_at')
     .eq('sokh_id', sokhId)
     .eq('contact_phone', contactPhone)
     .is('used_at', null)
+    .is('revoked_at', null)
     .order('created_at', { ascending: false })
     .limit(5);
 
