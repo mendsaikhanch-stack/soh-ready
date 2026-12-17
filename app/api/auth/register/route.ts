@@ -6,6 +6,7 @@ import { enqueueRepair } from '@/app/lib/jobs/dispatch';
 import { normalizeSohName } from '@/app/lib/directory/normalize';
 import { loadSokhBuildings } from '@/app/lib/sokh-buildings';
 import { findAuthUserIdByEmail } from '@/app/lib/auth-signins';
+import { ONE_ACCOUNT_PER_UNIT_SOKHS, FULL_PROFILE_SOKHS, RESIDENT_TYPES, parsePlates } from '@/app/lib/register-rules';
 
 const CLAIM_COOKIE = 'manual-hoa-claim';
 
@@ -33,10 +34,11 @@ function normUnit(v: unknown): string {
 
 const ROSTER_MIN = 10;
 
-// Нэг тоотод НЭГ л аппын бүртгэл зөвшөөрөх СӨХ-үүд (хэрэглэгч 2026-12-12: зөвхөн ICTown #2694).
+// Нэг тоотод НЭГ л аппын бүртгэл зөвшөөрөх СӨХ-үүд (app/lib/register-rules.ts: ICTown #2694, Хос сувд #2707).
 // Тоот аль хэдийн хэн нэгний бүртгэлтэй холбоотой бол шинэ хүнийг бүртгэхгүй (pending_claim мөр ч
 // үүсгэхгүй), СӨХ-өөс лавлахыг зөвлөж утсыг нь өгнө. Бусад СӨХ хуучин хэвээр: хүлээгдэж буй мөр үүснэ.
-const ONE_ACCOUNT_PER_UNIT = new Set<number>([2694]);
+const ONE_ACCOUNT_PER_UNIT = new Set<number>(ONE_ACCOUNT_PER_UNIT_SOKHS);
+const FULL_PROFILE = new Set<number>(FULL_PROFILE_SOKHS);
 
 function unitOccupiedResponse(sokhPhone: string) {
   return NextResponse.json({
@@ -71,7 +73,8 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const { phone, password, name, apartment, unit, building, sokh_id: sokhIdRaw, sokh_name, khoroo_id } = await req.json();
+    const { phone, password, name, apartment, unit, building, sokh_id: sokhIdRaw, sokh_name, khoroo_id,
+      resident_type: residentTypeRaw, plates: platesRaw, no_car: noCarRaw } = await req.json();
     let sokh_id: number | undefined = sokhIdRaw;
 
     if (!phone || !password || !name) {
@@ -94,6 +97,23 @@ export async function POST(req: NextRequest) {
     }
     if (building && (typeof building !== 'string' || building.trim().length > 20)) {
       return NextResponse.json({ error: 'Байрны дугаар буруу байна' }, { status: 400 });
+    }
+
+    // Хос сувд гэх мэт СӨХ: эзэмшлийн төрөл, машины дугаар (эсвэл «машингүй») заавал
+    let residentType: string | null = null;
+    let plates: string[] = [];
+    if (typeof sokhIdRaw === 'number' && FULL_PROFILE.has(sokhIdRaw)) {
+      if (!RESIDENT_TYPES.includes(residentTypeRaw)) {
+        return NextResponse.json({ error: 'Эзэмшлийн төрлөө сонгоно уу (өмчлөгч / түрээслэгч / гэр бүлийн гишүүн)' }, { status: 400 });
+      }
+      residentType = residentTypeRaw;
+      if (noCarRaw !== true) {
+        const parsed = parsePlates(platesRaw);
+        if (!parsed) {
+          return NextResponse.json({ error: 'Машины улсын дугаараа зөв оруулна уу (жишээ: 1234УБА), машингүй бол «Машингүй»-г сонгоно уу' }, { status: 400 });
+        }
+        plates = parsed;
+      }
     }
 
     const cleanPhone = phone.trim();
@@ -363,6 +383,26 @@ export async function POST(req: NextRequest) {
         .select('id')
         .single();
       resident = created as { id: number } | null;
+    }
+
+    if (resident?.id && sokh_id && FULL_PROFILE.has(sokh_id)) {
+      const { error: rtErr } = await supabaseAdmin.from('residents')
+        .update({ resident_type: residentType, profile_completed_at: new Date().toISOString() })
+        .eq('id', resident.id);
+      if (rtErr) console.error('[register] resident_type', rtErr.message);
+      if (plates.length) {
+        const { data: known } = await supabaseAdmin.from('parking_vehicles')
+          .select('plate_number').eq('sokh_id', sokh_id).eq('status', 'active').in('plate_number', plates);
+        const have = new Set((known || []).map((v) => v.plate_number as string));
+        const rows = plates.filter((p) => !have.has(p)).map((p) => ({
+          sokh_id, plate_number: p, resident_name: name.trim(), status: 'active',
+          apartment: [cleanBuilding, cleanUnit].filter(Boolean).join(' ') || null,
+        }));
+        if (rows.length) {
+          const { error: vErr } = await supabaseAdmin.from('parking_vehicles').insert(rows);
+          if (vErr) console.error('[register] vehicles', vErr.message);
+        }
+      }
     }
 
     let claim: LinkReport | null = null;

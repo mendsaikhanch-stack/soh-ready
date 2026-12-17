@@ -2,6 +2,7 @@
 
 import { Suspense, useState, useEffect } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
+import { FULL_PROFILE_SOKHS, RESIDENT_TYPES, RESIDENT_TYPE_LABELS, parsePlates } from '@/app/lib/register-rules';
 import { supabase } from '@/app/lib/supabase';
 import { useAuth } from '@/app/lib/auth-context';
 import { safeSession } from '@/app/lib/safe-storage';
@@ -56,6 +57,10 @@ function RegisterInner() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [consent, setConsent] = useState(false);
+  // Зарим СӨХ (Хос сувд) бүртгэлд эзэмшлийн төрөл, машины дугаарыг заавал авна
+  const [residentType, setResidentType] = useState('');
+  const [plates, setPlates] = useState('');
+  const [noCar, setNoCar] = useState(false);
 
   // Орц бүрийн постерын QR `?b=2-1` гэж байр/орцоо дагуулж ирдэг — олон орцтой
   // СӨХ-д тоот давтагддаг тул оршин суугч байраа гараар бичихгүй, буруу бичихгүй.
@@ -68,6 +73,7 @@ function RegisterInner() {
   // Байр бүр ганц орцтой тул энэ үед «Орц» талбар хэрэггүй.
   const [buildings, setBuildings] = useState<string[]>([]);
   const pickBuilding = buildings.length > 1;
+  const fullProfile = !!selectedSokh?.id && FULL_PROFILE_SOKHS.includes(selectedSokh.id);
   useEffect(() => {
     setBuildings([]); setApartment('');
     if (!selectedSokh?.id) return;
@@ -231,6 +237,11 @@ function RegisterInner() {
     if (password.trim() !== confirmPassword.trim()) { setError('Нууц үг таарахгүй байна'); return; }
     if (!consent) { setError('Үйлчилгээний нөхцөл, нууцлалын бодлоготой танилцаж зөвшөөрнө үү'); return; }
     if (pickBuilding && !qrBuilding && !apartment) { setError('Байраа сонгоно уу'); return; }
+    if (fullProfile) {
+      if (!door.trim()) { setError('Тоотоо оруулна уу'); return; }
+      if (!residentType) { setError('Эзэмшлийн төрлөө сонгоно уу'); return; }
+      if (!noCar && !parsePlates(plates)) { setError('Машины улсын дугаараа зөв оруулна уу (жишээ: 1234УБА), машингүй бол «Машингүй»-г чагтална уу'); return; }
+    }
 
     setLoading(true);
 
@@ -254,6 +265,7 @@ function RegisterInner() {
           sokh_id: selectedSokh?.id,
           sokh_name: !selectedSokh && customSokhName.trim() ? customSokhName.trim() : undefined,
           khoroo_id: !selectedSokh && customSokhName.trim() ? selectedKhoroo?.id : undefined,
+          ...(fullProfile ? { resident_type: residentType, no_car: noCar, plates: noCar ? undefined : plates } : {}),
         }),
       });
 
@@ -545,6 +557,35 @@ function RegisterInner() {
                     className="border rounded-lg px-3 py-2 text-sm" />
                 </div>
               </div>
+
+              {fullProfile && (
+                <>
+                  {(buildingValue.trim() || door.trim()) && (
+                    <p className="text-sm bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                      Та <b>{buildingValue.trim() ? `${buildingValue.trim()} байрны ` : ''}{door.trim() ? `${door.trim()} тоот` : '…'}</b>-д бүртгүүлж байна.
+                      <span className="block text-xs text-amber-700 mt-0.5">Нэг тоотод нэг л хүн бүртгүүлнэ — байр, тоотоо сайн шалгаарай.</span>
+                    </p>
+                  )}
+                  <div>
+                    <label className="text-xs text-gray-500 mb-1 block">Эзэмшлийн төрөл *</label>
+                    <select value={residentType} onChange={e => setResidentType(e.target.value)}
+                      className={`w-full border rounded-xl px-4 py-3 text-sm bg-white ${residentType ? '' : 'text-gray-400'}`}>
+                      <option value="">Сонгоно уу</option>
+                      {RESIDENT_TYPES.map(t => <option key={t} value={t} className="text-gray-900">{RESIDENT_TYPE_LABELS[t]}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-xs text-gray-500 mb-1 block">Машины улсын дугаар *</label>
+                    <input placeholder="1234УБА (хэд байвал таслалаар)" value={plates} disabled={noCar}
+                      onChange={e => setPlates(e.target.value.toUpperCase())}
+                      className="w-full border rounded-xl px-4 py-3 text-sm bg-white disabled:bg-gray-100 disabled:text-gray-400" />
+                    <label className="flex items-center gap-2 mt-2 text-sm text-gray-600 cursor-pointer select-none">
+                      <input type="checkbox" checked={noCar} onChange={e => setNoCar(e.target.checked)} className="h-4 w-4 accent-blue-600" />
+                      Машингүй
+                    </label>
+                  </div>
+                </>
+              )}
 
               <div className="border-t pt-3 mt-2">
                 <p className="text-xs text-gray-500 mb-2 font-medium">Нууц үг тохируулах</p>
