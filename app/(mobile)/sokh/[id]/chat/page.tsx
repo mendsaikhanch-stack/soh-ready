@@ -51,7 +51,8 @@ export default function ChatPage() {
       });
     }
   };
-  useVisiblePolling(fetchNew, 5000, !loading);
+  // Disk IO хэмнэх: 5с → 10с. Чат нээлттэй, дэлгэц харагдаж байх үед л ажиллана.
+  useVisiblePolling(fetchNew, 10_000, !loading);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });

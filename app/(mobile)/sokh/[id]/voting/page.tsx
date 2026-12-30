@@ -45,8 +45,9 @@ export default function VotingPage() {
     if (saved) setMyVotes(JSON.parse(saved));
   }, [params.id]);
 
-  // Realtime-ийн оронд: харагдаж байх үед 15с тутам санал/шинэ асуулгыг шинэчилнэ.
-  useVisiblePolling(() => fetchPolls(), 15_000);
+  // Realtime-ийн оронд: харагдаж байх үед 60с тутам санал/шинэ асуулгыг шинэчилнэ.
+  // Өөрийн санал optimistic update-ээр шууд харагдана; бусдын санал 1 минут хүртэл хоцорно.
+  useVisiblePolling(() => fetchPolls(), 60_000);
 
   const vote = async (pollId: number, choice: 'yes' | 'no') => {
     if (myVotes[pollId] || voting) return;

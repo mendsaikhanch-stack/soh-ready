@@ -38,17 +38,25 @@ export default function NotificationToast() {
     // аппаа нээлттэй (утсан дээр арын фонд ч) орхивол Realtime сервер WAL-ийг
     // тасралтгүй poll хийж (`realtime.list_changes`), Disk I/O-ийн гол хэрэглэгч
     // болж байв (pg_stat_statements: 1.5 сая дуудлага, нийт хугацааны 63.7%).
-    // Одоо зөвхөн дэлгэц харагдаж байх үед 60с тутам + буцаж ирэхэд индекстэй
-    // хоёр жижиг query хийнэ. Яаралтай мэдэгдэл нь web push-оор очдог хэвээр.
+    // Одоо зөвхөн дэлгэц харагдаж байх үед 3 минут тутам + буцаж ирэхэд индекстэй
+    // хоёр жижиг query хийнэ (буцаж ирэхэд сүүлийн шалгалтаас 30с өнгөрөөгүй бол
+    // алгасна). Яаралтай мэдэгдэл нь web push-оор очдог хэвээр.
+    // 2026-12-29: Nano instance-ийн Disk IO budget дуусч байна гэсэн анхааруулгаар
+    // 60с-ээс 3 минут болгож сийрэгжүүлэв.
+    const POLL_MS = 180_000;
+    const MIN_GAP_MS = 30_000;
     const ICONS: Record<string, string> = { debt: '💰', announcement: '📢', custom: '✉️' };
     let lastAnn: number | null = null;
     let lastSn: number | null = null;
     let busy = false;
     let cancelled = false;
+    let lastPoll = 0;
 
-    const poll = async () => {
+    const poll = async (force = false) => {
       if (busy || cancelled || document.visibilityState !== 'visible') return;
+      if (!force && Date.now() - lastPoll < MIN_GAP_MS) return;
       busy = true;
+      lastPoll = Date.now();
       try {
         const annQ = supabase.from('announcements').select('id, title, content')
           .eq('sokh_id', sokhId).order('id', { ascending: false }).limit(3);
@@ -84,8 +92,8 @@ export default function NotificationToast() {
       }
     };
 
-    poll();
-    const timer = setInterval(poll, 60_000);
+    poll(true);
+    const timer = setInterval(() => poll(true), POLL_MS);
     const onVisible = () => { if (document.visibilityState === 'visible') poll(); };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
