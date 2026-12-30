@@ -18,6 +18,7 @@ export interface DeviceRow {
   account_mask: string | null;
   auto_apply: boolean;
   status: string;
+  last_seen_at?: string | null;
 }
 
 export function toDeviceConfig(d: DeviceRow): DeviceConfig {
@@ -147,7 +148,7 @@ export const supabaseBankSmsStore: BankSmsStore = {
 export async function loadDeviceByTokenHash(tokenHash: string): Promise<DeviceRow | null> {
   const { data, error } = await supabaseAdmin
     .from('bank_sms_devices')
-    .select('id, sokh_id, display_name, bank, allowed_senders, account_mask, auto_apply, status')
+    .select('id, sokh_id, display_name, bank, allowed_senders, account_mask, auto_apply, status, last_seen_at')
     .eq('token_hash', tokenHash)
     .maybeSingle();
   if (error) throw new Error(`device_lookup: ${error.message}`);
