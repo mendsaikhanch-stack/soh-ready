@@ -354,6 +354,23 @@ export async function resolveDevice<T extends { status: string }>(
   return { ok: true, device };
 }
 
+/**
+ * «Сүүлд холбогдсон» (last_seen_at)-ийг дахин бичих эсэх. Gmail relay 5 минут тутам
+ * амьд байгаагаа мэдэгддэг тул бүрийг нь бичвэл өдөрт ~288 UPDATE болж Nano
+ * instance-ийн Disk IO-г дэмий зарцуулна (2026-12-29 анхааруулга). 15 минутаас
+ * шинэ бол алгасна — админ дээр «Холбогдсон» нь 30 минутын цонхтой тул хэвээр.
+ */
+export const LAST_SEEN_MIN_GAP_MS = 15 * 60_000;
+export function isLastSeenStale(
+  lastSeenAt: string | null | undefined,
+  nowMs: number,
+  minGapMs: number = LAST_SEEN_MIN_GAP_MS,
+): boolean {
+  if (!lastSeenAt) return true;
+  const t = Date.parse(lastSeenAt);
+  return !Number.isFinite(t) || nowMs - t >= minGapMs;
+}
+
 /** «+131888», «131 888» → «131888». Үсэгтэй нэрийг том үсгээр. */
 export function normalizeSender(s: string): string {
   const t = s.trim();

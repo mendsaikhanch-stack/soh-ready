@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   normalizeReference, parseBankSms, processIncomingSms, matchTransaction, resolveDevice,
   generateDeviceToken, hashDeviceToken, validatePayload, transactionIdempotencyKey,
+  isLastSeenStale, LAST_SEEN_MIN_GAP_MS,
   type BankSmsStore, type DeviceConfig, type NewTransaction, type MatchPatch,
   type EventStatus, type OpenInvoice,
 } from '../app/lib/bank-sms/core.ts';
@@ -384,5 +385,24 @@ describe('төлбөртэй холбох (9-р хэсэг)', () => {
     assert.equal(t.resident_id, 10);
     assert.equal(m.payments.length, 1);
     await assert.rejects(m.store.applyPayment({ transactionId: t.id, residentId: 12, invoiceId: null, adminId: 1, mode: 'manual' }), /already_resolved/);
+  });
+});
+
+describe('isLastSeenStale — амьд байгааг илтгэх дохиог сийрэг бичих', () => {
+  const now = Date.parse('2026-12-30T12:00:00Z');
+  test('хэзээ ч бичигдээгүй бол бичнэ', () => {
+    assert.equal(isLastSeenStale(null, now), true);
+    assert.equal(isLastSeenStale(undefined, now), true);
+  });
+  test('15 минутаас шинэ бол алгасна', () => {
+    assert.equal(isLastSeenStale(new Date(now - 5 * 60_000).toISOString(), now), false);
+    assert.equal(isLastSeenStale(new Date(now - LAST_SEEN_MIN_GAP_MS + 1000).toISOString(), now), false);
+  });
+  test('15 минут ба түүнээс хуучин бол бичнэ', () => {
+    assert.equal(isLastSeenStale(new Date(now - LAST_SEEN_MIN_GAP_MS).toISOString(), now), true);
+    assert.equal(isLastSeenStale(new Date(now - 60 * 60_000).toISOString(), now), true);
+  });
+  test('уншигдахгүй огноо бол бичнэ', () => {
+    assert.equal(isLastSeenStale('not-a-date', now), true);
   });
 });

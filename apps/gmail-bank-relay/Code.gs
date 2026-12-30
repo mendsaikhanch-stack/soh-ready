@@ -14,6 +14,7 @@
 var SERVER = 'https://www.khotol.com';
 var OVERLAP_SEC = 15 * 60; // сүүлд амжилттай илгээснээс 15 мин өмнөхөөс дахин шалгана
 var FIRST_RUN_DAYS = 2;
+var PING_EVERY_SEC = 15 * 60; // «Сүүлд холбогдсон» дохио — админ дээр 30 мин дотор бол «Холбогдсон»
 var DEFAULT_FROM = 'XacInfo@xacbank.mn'; // ХасБанкны гүйлгээний мэдэгдэл (2026-10-27)
 
 function relayBankEmails() {
@@ -50,10 +51,13 @@ function relayBankEmails() {
     props.setProperty('CURSOR', String(cursor));
     // Амьд байгааг илтгэх дохио: имэйл ирээгүй үед ч админ дээрх «Сүүлд холбогдсон»
     // шинэчлэгдэнэ. Удаан шинэчлэгдэхгүй бол скрипт зогссон гэсэн үг.
-    if (sent === 0) {
+    // Disk IO хэмнэх: дохиог 15 минутад нэгээс олон илгээхгүй (имэйл шалгалт 5 мин хэвээр).
+    var lastPing = Number(props.getProperty('LAST_PING') || 0);
+    if (sent === 0 && now - lastPing >= PING_EVERY_SEC) {
       UrlFetchApp.fetch(SERVER + '/api/bank-sms', {
         headers: { Authorization: 'Bearer ' + token }, muteHttpExceptions: true, followRedirects: false,
       });
+      props.setProperty('LAST_PING', String(now));
     }
   } finally {
     lock.releaseLock();

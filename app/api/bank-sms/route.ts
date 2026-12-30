@@ -4,7 +4,7 @@ import {
   bankSmsAuthFailLimiter, bankSmsDeviceLimiter, bankSmsIpLimiter,
 } from '@/app/lib/rate-limit';
 import {
-  MAX_REQUEST_BYTES, processIncomingSms, resolveDevice, validatePayload,
+  MAX_REQUEST_BYTES, isLastSeenStale, processIncomingSms, resolveDevice, validatePayload,
 } from '@/app/lib/bank-sms/core';
 import {
   loadDeviceByTokenHash, supabaseBankSmsStore, toDeviceConfig, touchDevice, type DeviceRow,
@@ -60,7 +60,10 @@ export async function GET(request: Request) {
   try {
     const auth = await authenticate(request);
     if ('response' in auth) return auth.response;
-    await touchDevice(auth.device.id, { last_seen_at: new Date().toISOString() });
+    // Амьд байгаагийн дохио (Gmail relay 5 мин тутам): 15 минутаас шинэ бол DB-д бичихгүй.
+    if (isLastSeenStale(auth.device.last_seen_at, Date.now())) {
+      await touchDevice(auth.device.id, { last_seen_at: new Date().toISOString() });
+    }
     return json({
       ok: true,
       device: auth.device.display_name,
