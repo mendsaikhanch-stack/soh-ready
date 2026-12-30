@@ -63,7 +63,7 @@ export default function AdminDashboard() {
 
       const [payRes, annRows, maintRows, compRows, pollRows, msgRows] = await Promise.all([
         residentIds.length
-          ? adminFrom('payments').select('amount').in('resident_id', residentIds)
+          ? adminFrom('payments').select('amount').in('resident_id', residentIds).eq('status', 'paid')
           : Promise.resolve({ data: [] as { amount: number }[] }),
         adminFrom('announcements').select('id').eq('sokh_id', sokhId),
         adminFrom('maintenance_requests').select('id').eq('sokh_id', sokhId).eq('status', 'pending'),

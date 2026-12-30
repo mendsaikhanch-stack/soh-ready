@@ -127,7 +127,7 @@ export default function AdminPayments() {
     // Өмнө нь .limit(50) байсан тул «Нийт цуглуулсан», «Энэ сарын орлого», Excel татах нь
     // зөвхөн сүүлийн 50 төлбөрийг (ихэвчлэн өнөөдрийнхийг) тоолж, хянах самбартай зөрдөг байв.
     const pay = residentIds.length
-      ? await selectAll<Payment>(() => adminFrom('payments').select('*').in('resident_id', residentIds).order('id', { ascending: true }))
+      ? await selectAll<Payment>(() => adminFrom('payments').select('*').in('resident_id', residentIds).eq('status', 'paid').order('id', { ascending: true }))
       : [];
     setPayments(pay.sort((a, b) => (b.paid_at || '').localeCompare(a.paid_at || '')));
 
@@ -211,12 +211,22 @@ export default function AdminPayments() {
     if (!confirm(msg)) return;
     setResolving(n.id);
     try {
-      const r = await fetch('/api/admin/payment-notices', {
+      let r = await fetch('/api/admin/payment-notices', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: n.id, action }),
       });
-      const d = await r.json().catch(() => ({}));
+      let d = await r.json().catch(() => ({}));
+      // Банкны хуулгаар аль хэдийн орсон байж болзошгүй — дарга тусад нь баталсан үед л давхар бичнэ
+      if (r.status === 409 && d.code === 'bank_already_recorded') {
+        if (!confirm(`${d.error}\n\nЭнэ нь ӨӨР, нэмэлт шилжүүлэг гэдэгт итгэлтэй байна уу?`)) return;
+        r = await fetch('/api/admin/payment-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: n.id, action, force: true }),
+        });
+        d = await r.json().catch(() => ({}));
+      }
       if (!r.ok) alert(d.error || 'Алдаа гарлаа');
       else if (d.status === 'duplicate') alert(d.message);
       else if (d.closed_others > 0) alert(`Бүртгэлээ. Мөн энэ айлын давхар ${d.closed_others} мэдэгдлийг хаалаа.`);

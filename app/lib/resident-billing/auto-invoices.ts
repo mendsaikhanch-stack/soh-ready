@@ -229,6 +229,8 @@ export async function runResidentInvoices(now: Date = new Date()): Promise<Resid
         .from('payments')
         .select('resident_id, amount, paid_at, invoice_id')
         .in('resident_id', chunk)
+        // Цуцалсан (давхардсан) төлбөр нэхэмжлэх хаах ёсгүй (ICTown 2026-12-30)
+        .eq('status', 'paid')
         .order('id')
         .range(from, to));
       if (payErr) { result.errors.push(`${o.name}: төлбөр уншиж чадсангүй — ${payErr.message}`); continue; }

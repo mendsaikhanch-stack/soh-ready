@@ -82,7 +82,7 @@ export async function GET(req: NextRequest) {
     for (let i = 0; i < rIds.length; i += 150) {
       const chunk = rIds.slice(i, i + 150);
       payments.push(...await allPages<{ amount: number; paid_at: string }>((f, t) =>
-        supabaseAdmin.from('payments').select('amount, paid_at').in('resident_id', chunk).order('id').range(f, t)));
+        supabaseAdmin.from('payments').select('amount, paid_at').in('resident_id', chunk).eq('status', 'paid').order('id').range(f, t)));
     }
 
     const [items, invoices] = await Promise.all([

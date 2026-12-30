@@ -94,7 +94,7 @@ function StatementsContent() {
 
     const [{ data: pay }, { data: bi }, { data: pyb }, { data: rf }] = await Promise.all([
       residentIds.length
-        ? adminSelectAll(() => adminFrom('payments').select('*').in('resident_id', residentIds).order('id', { ascending: true }))
+        ? adminSelectAll(() => adminFrom('payments').select('*').in('resident_id', residentIds).eq('status', 'paid').order('id', { ascending: true }))
         : Promise.resolve({ data: [] }),
       adminFrom('budget_items').select('*').eq('sokh_id', sokhId).eq('year', year),
       adminFrom('payables').select('*').eq('sokh_id', sokhId),

@@ -3,10 +3,12 @@ import { supabaseAdmin } from '@/app/lib/supabase-admin';
 import { checkAnyAuth } from '@/app/lib/session-token';
 import { DEMO_READONLY_MESSAGE } from '@/app/lib/demo-admin';
 import { writeAllocatedPayment, type AllocInvoice } from '@/app/lib/payments/allocate';
+import { bankPaidNear } from '@/app/lib/payments/duplicate';
 
 // /api/admin/payment-notices — оршин суугчийн «Би шилжүүлсэн» мэдэгдэл
 //   GET                                   → pending мэдэгдлүүд + айлын нэхэмжлэхийн төлөв, давхардлын тоо
-//   POST { id, action:'confirm'|'reject' }
+//   POST { id, action:'confirm'|'reject', force? }
+//     409 code='bank_already_recorded' — энэ айлд ойролцоо өдөр банкаар төлбөр орсон; force-оор л давна
 //
 // Яагаад сервер дээр: өмнө нь админ хуудас клиентээс шууд payments-д мөр нэмдэг байсан.
 // Нэхэмжлэхийг хаадаггүй, давхар дарахад давхар төлбөр бичдэг байсан тул
@@ -102,7 +104,7 @@ export async function POST(req: NextRequest) {
 
   const { data: notice } = await supabaseAdmin
     .from('payment_notices')
-    .select('id, sokh_id, resident_id, amount, description, status')
+    .select('id, sokh_id, resident_id, amount, description, status, created_at')
     .eq('id', id)
     .eq('sokh_id', a.sokhId)
     .maybeSingle();
@@ -148,6 +150,20 @@ export async function POST(req: NextRequest) {
       closed_others: closed,
       message: 'Энэ айлын нэхэмжлэх аль хэдийн төлөгдсөн байна (банкны хуулгаар бүртгэгдсэн байх). Давхар төлбөр бичсэнгүй, мэдэгдлийг хаалаа.',
     });
+  }
+
+  // Хуулга түрүүлж орсон бол яг тэр шилжүүлгийг мэдэгдлээр дахин бичихгүй (ICTown 2026-12-30 аудит).
+  if (body?.force !== true) {
+    const { data: pays, error: payErr } = await supabaseAdmin.from('payments')
+      .select('amount, paid_at, external_ref, provider').eq('resident_id', residentId).eq('status', 'paid');
+    if (payErr) return NextResponse.json({ error: 'Төлбөр шалгаж чадсангүй. Дахин оролдоно уу.' }, { status: 500 });
+    const near = bankPaidNear(notice.created_at as string, pays || []);
+    if (near > 0) {
+      return NextResponse.json({
+        code: 'bank_already_recorded', bank_amount: near,
+        error: `Энэ айлаас ойролцоо өдөр банкны хуулгаар ${near.toLocaleString()}₮ аль хэдийн бүртгэгдсэн байна (мэдэгдэл: ${amount.toLocaleString()}₮). Баталбал давхардаж магадгүй.`,
+      }, { status: 409 });
+    }
   }
 
   if (!(await claim('confirmed', null))) {

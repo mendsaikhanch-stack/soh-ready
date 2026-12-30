@@ -266,6 +266,7 @@ export default function PaymentsPage() {
       let payQuery = supabase
         .from('payments')
         .select('*')
+        .eq('status', 'paid')
         .order('created_at', { ascending: false })
         .limit(20);
 

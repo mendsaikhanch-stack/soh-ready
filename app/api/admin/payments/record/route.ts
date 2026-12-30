@@ -41,7 +41,7 @@ export async function POST(req: NextRequest) {
   // Давхар даралт: ижил айл, ижил дүн сүүлийн 10 минутад
   const since = new Date(Date.now() - 10 * 60 * 1000).toISOString();
   const { data: recent } = await supabaseAdmin
-    .from('payments').select('id, amount, created_at').eq('resident_id', residentId).gte('created_at', since);
+    .from('payments').select('id, amount, created_at').eq('resident_id', residentId).eq('status', 'paid').gte('created_at', since);
   const recentSum = (recent || []).reduce((s, p) => s + Number(p.amount), 0);
   if (!force && recentSum === amount) {
     return NextResponse.json({

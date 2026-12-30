@@ -49,7 +49,7 @@ export default function AnalyticsPage() {
       supabase.from('residents').select('*', { count: 'exact', head: true }),
       supabase.from('sokh_organizations').select('*', { count: 'exact', head: true }),
       supabase.from('residents').select('debt'),
-      supabase.from('payments').select('amount, created_at').order('created_at', { ascending: false }).limit(500),
+      supabase.from('payments').select('amount, created_at').eq('status', 'paid').order('created_at', { ascending: false }).limit(500),
       supabase.from('announcements').select('*', { count: 'exact', head: true }),
       supabase.from('maintenance_requests').select('*', { count: 'exact', head: true }),
       supabase.from('complaints').select('*', { count: 'exact', head: true }),

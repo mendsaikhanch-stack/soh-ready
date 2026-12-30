@@ -123,7 +123,7 @@ export default function AdminFinanceHub() {
     // payments-д sokh_id байхгүй — proxy нь resident_id-ээр tenant scope хийдэг
     const [{ data: allPay }, { data: items }, { data: plans }, { data: inv }, { data: rf }, { data: pyb, error: pybErr }] = await Promise.all([
       residentIds.length
-        ? adminSelectAll(() => adminFrom('payments').select('*').in('resident_id', residentIds).order('id', { ascending: true }))
+        ? adminSelectAll(() => adminFrom('payments').select('*').in('resident_id', residentIds).eq('status', 'paid').order('id', { ascending: true }))
         : Promise.resolve({ data: [] }),
       adminSelectAll(() => adminFrom('budget_items').select('*').eq('sokh_id', sokhId).order('id', { ascending: true })),
       adminSelectAll(() => adminFrom('budget_plans').select('*').eq('sokh_id', sokhId).order('id', { ascending: true })),

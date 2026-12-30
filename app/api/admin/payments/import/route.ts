@@ -3,6 +3,7 @@ import { supabaseAdmin } from '@/app/lib/supabase-admin';
 import { checkAnyAuth } from '@/app/lib/session-token';
 import { DEMO_READONLY_MESSAGE } from '@/app/lib/demo-admin';
 import { writeAllocatedPayment } from '@/app/lib/payments/allocate';
+import { alreadyImported, bankCodes, type PriorPayment } from '@/app/lib/payments/duplicate';
 import { learnPayerLinks } from '@/app/lib/payments/payer-links';
 
 // POST /api/admin/payments/import { rows: [{ key, resident_id, amount, description, paid_at, external_ref, payer? }] }
@@ -55,6 +56,19 @@ export async function POST(req: NextRequest) {
     : { data: [] };
   const existing = new Set(((ex || []) as { external_ref: string }[]).map(e => e.external_ref));
 
+  // Ижил гүйлгээ өөр хэлбэрийн түлхүүрээр эсвэл банкны SMS-ээр орсон байж болно — SX/XB кодоор тулгана.
+  // Цуцалсан мөрийг ч тооцно: давхар гэж цуцалсныг дахин оруулахгүй. Алдаа гарвал бичихгүй зогсоно.
+  const codes = [...new Set(refs.flatMap(bankCodes))];
+  const prior: PriorPayment[] = [];
+  if (codes.length) {
+    const { data, error } = await supabaseAdmin.from('payments')
+      .select('external_ref, description, residents!inner(sokh_id)')
+      .eq('residents.sokh_id', sokhId)
+      .or(codes.flatMap(c => [`external_ref.ilike.*${c}*`, `description.ilike.*${c}*`]).join(','));
+    if (error) return NextResponse.json({ error: 'Давхардал шалгаж чадсангүй. Дахин оролдоно уу.' }, { status: 500 });
+    prior.push(...((data || []) as unknown as PriorPayment[]));
+  }
+
   const results: { key: number; ok: boolean; error?: string; applied?: number; advance?: number }[] = [];
   const debtDelta = new Map<number, number>();
   const learned: { payer: string | null | undefined; residentId: number }[] = [];
@@ -65,7 +79,7 @@ export async function POST(req: NextRequest) {
     const ref = String(r.external_ref || '').trim().slice(0, 200);
     if (!residents.has(residentId)) { results.push({ key: r.key, ok: false, error: 'Айл олдсонгүй' }); continue; }
     if (!Number.isFinite(amount) || amount <= 0 || !ref) { results.push({ key: r.key, ok: false, error: 'Дүн буруу' }); continue; }
-    if (existing.has(ref)) { results.push({ key: r.key, ok: false, error: 'Өмнө бүртгэгдсэн (давхардал) — дахин оруулахгүй' }); continue; }
+    if (existing.has(ref) || alreadyImported(ref, prior)) { results.push({ key: r.key, ok: false, error: 'Өмнө бүртгэгдсэн (давхардал) — дахин оруулахгүй' }); continue; }
     const paidAt = r.paid_at && !Number.isNaN(Date.parse(r.paid_at)) ? new Date(r.paid_at).toISOString() : undefined;
     try {
       const out = await writeAllocatedPayment({

@@ -51,7 +51,7 @@ export default function AdminReports() {
       const { data: pay } = await supabase
         .from('payments')
         .select('amount,paid_at,resident_id, residents!inner(sokh_id)')
-        .eq('residents.sokh_id', sokhId)
+        .eq('residents.sokh_id', sokhId).eq('status', 'paid')
         .order('paid_at', { ascending: false });
       setPayments(pay || []);
       // Хуудаслан уншина — PostgREST нэг удаад ≤1000 мөр буцаадаг
