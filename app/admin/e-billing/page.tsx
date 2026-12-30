@@ -69,7 +69,7 @@ interface ParsedRow {
 }
 
 /** Хуулгын банкны кодгүйгээр өмнө бүртгэгдсэн төлбөр («Би шилжүүлсэн», гараар) — нэг мэдэгдэл = нэг бүлэг */
-interface PriorPay { resident_id: number; amount: number; day: string; label: string }
+interface PriorPay { key: string; resident_id: number; amount: number; day: string; label: string }
 
 type ColumnKey = 'code' | 'amount' | 'date' | 'memo' | 'payer' | 'ref';
 
@@ -153,8 +153,8 @@ export default function AdminEBilling() {
   const [priorPays, setPriorPays] = useState<PriorPay[]>([]);
   /** Апп-д бүртгэсэн орлого өдрөөр — хуулгатай тулгахад */
   const [appByDay, setAppByDay] = useState<Map<string, number>>(new Map());
-  /** Сэжигтэй мөрийг дарга «тэр төлбөр мөн» гэж баталсан — давхар оруулахгүй */
-  const [samePay, setSamePay] = useState<Set<number>>(new Set());
+  /** Сэжигтэй мөрийг дарга «тэр төлбөр мөн» гэж баталсан (rowNo → PriorPay.key) — давхар оруулахгүй */
+  const [samePay, setSamePay] = useState<Record<number, string>>({});
   /** Суралцсан илгээгч → айл (`resident_payer_links`). Тоотгүй QR гүйлгээг илгээгчийн дансаар таньна. */
   const [payerLinks, setPayerLinks] = useState<Map<string, { resident_id: number; ambiguous: boolean }>>(new Map());
   /** «Энэ өөр төлбөр» — мэдэгдэлтэй таарсан ч дарга бүртгэхийг сонгосон мөрүүд */
@@ -245,7 +245,7 @@ export default function AdminEBilling() {
           const tx = p.provider_txn_id || '';
           const key = tx ? `${tx.split(':').slice(0, 2).join(':')}@${p.resident_id}` : `id:${p.id}`;
           const g = groups.get(key) || {
-            resident_id: p.resident_id, amount: 0, day: localDay(p.paid_at || p.created_at),
+            key, resident_id: p.resident_id, amount: 0, day: localDay(p.paid_at || p.created_at),
             label: tx.startsWith('notice:') ? '«Би шилжүүлсэн» мэдэгдлээр' : tx.startsWith('record:') ? 'гараар' : 'өмнө',
           };
           g.amount += Number(p.amount) || 0;
@@ -259,6 +259,7 @@ export default function AdminEBilling() {
         .eq('type', 'income').not('external_ref', 'is', null);
       for (const r of (incRefs as unknown as { external_ref: string; amount: number; paid_on: string | null }[]) || []) {
         refs.add(r.external_ref);
+        for (const c of txnCodes(r.external_ref)) codes.add(c); // түлхүүрийн хэлбэр өөр байсан ч танина
         if (r.paid_on) addDay(r.paid_on, Number(r.amount) || 0);
       }
       setAppByDay(byDay);
@@ -374,7 +375,7 @@ export default function AdminEBilling() {
       setRowErrors({});
       setOtherInc({});
       setForceNew(new Set());
-      setSamePay(new Set());
+      setSamePay({});
       setSplitN({});
       setPartAmt({});
       setView('all');
@@ -781,10 +782,27 @@ export default function AdminEBilling() {
 
     // Ижил мөнгө өөр байрны айлд эсвэл өөр дүнгээр аль хэдийн бүртгэгдсэн үү (ICTown 2026-12-30 аудит).
     // Ижил айл + ижил дүнгээр тулгагдсаныг (usedPrior) хассаны дараа л шалгана.
-    const checkRows: CheckRow[] = out.flatMap(p => p.resident && !p.duplicate && !forceNew.has(p.rowNo) ? [{
-      key: p.rowNo, residentId: p.resident.id, apartment: p.resident.apartment, name: p.resident.name,
-      payer: p.payer, amount: p.amount, day: localDay(p.paidAt || new Date().toISOString()),
-    }] : []);
+    // Айл нь тодорхойгүй мөрийг тоот (олон байрны нэг) болон илгээгчийн нэрээр мөн тулгаж асууна.
+    const describe = (g: PriorPay, owner: Resident) =>
+      `${[owner.building, owner.apartment].filter(Boolean).join(' ')} айлд ${g.amount.toLocaleString()}₮ (${g.label}, ${g.day})`;
+    for (const p of out) {
+      const idx = p.duplicate || !samePay[p.rowNo] ? -1 : priorPays.findIndex(g => g.key === samePay[p.rowNo]);
+      const owner = idx >= 0 ? residentById.get(priorPays[idx].resident_id) : undefined;
+      if (!owner) continue;
+      // Илгээгчийг буруу айлд суралцахгүйн тулд жинхэнэ айлыг нь тавина
+      p.resident = owner;
+      p.duplicate = true;
+      p.priorDup = true;
+      p.priorIdx = idx;
+      p.reason = `Аль хэдийн бүртгэгдсэн: ${describe(priorPays[idx], owner)} — дахин оруулахгүй`;
+      if (Math.abs(priorPays[idx].amount - p.amount) < 0.5) usedPrior.add(idx);
+    }
+    const checkRows: CheckRow[] = out.flatMap(p => p.duplicate || p.incomeCat || p.amount <= 0 || forceNew.has(p.rowNo)
+      || (!p.resident && (p.isPos || p.split)) ? [] : [{
+        key: p.rowNo, residentId: p.resident?.id ?? -1, name: p.resident?.name ?? '',
+        apartment: p.resident?.apartment ?? p.candidates[0]?.apartment ?? '',
+        payer: p.payer, amount: p.amount, day: localDay(p.paidAt || new Date().toISOString()),
+      }]);
     const suspects = findSuspects(checkRows, priorPays.flatMap((g, index) => {
       const r = residentById.get(g.resident_id);
       return r && !usedPrior.has(index)
@@ -794,19 +812,9 @@ export default function AdminEBilling() {
       const s = suspects.get(p.rowNo);
       if (!s) continue;
       const g = priorPays[s.priorIndex];
-      const owner = residentById.get(g.resident_id)!;
-      const what = `${[owner.building, owner.apartment].filter(Boolean).join(' ')} айлд ${g.amount.toLocaleString()}₮ (${g.label}, ${g.day})`;
       p.priorIdx = s.priorIndex;
-      if (samePay.has(p.rowNo)) {
-        // Илгээгчийг буруу айлд суралцахгүйн тулд жинхэнэ айлыг нь тавина
-        p.resident = owner;
-        p.duplicate = true;
-        p.priorDup = true;
-        p.reason = `Аль хэдийн бүртгэгдсэн: ${what} — дахин оруулахгүй`;
-      } else {
-        p.suspect = true;
-        if (!rowErrors[p.rowNo]) p.reason = `Давхардал байж магадгүй: ${what} бүртгэгдсэн байна. Энэ мөнгө мөн үү?`;
-      }
+      p.suspect = true;
+      if (!rowErrors[p.rowNo]) p.reason = `Давхардал байж магадгүй: ${describe(g, residentById.get(g.resident_id)!)} бүртгэгдсэн байна. Энэ мөнгө мөн үү?`;
     }
     return out;
   })();
@@ -834,7 +842,7 @@ export default function AdminEBilling() {
   };
   const clearChoice = (rowNo: number) => {
     setForceNew(s => { const n = new Set(s); n.delete(rowNo); return n; });
-    setSamePay(s => { const n = new Set(s); n.delete(rowNo); return n; });
+    setSamePay(s => { const n = { ...s }; delete n[rowNo]; return n; });
   };
 
   const setFix = (rowNo: number, text: string) => {
@@ -1205,7 +1213,7 @@ export default function AdminEBilling() {
                     {unbacked.length > 0 && (
                       <details className="mt-1">
                         <summary className="cursor-pointer">
-                          Хуулгад гүйлгээ нь олдоогүй {unbacked.length} төлбөр ({unbacked.reduce((s, g) => s + g.amount, 0).toLocaleString()}₮) — мөнгө орсон эсэхийг шалгаарай
+                          Хуулгад гүйлгээ нь олдоогүй {unbacked.length} төлбөр ({unbacked.reduce((s, g) => s + g.amount, 0).toLocaleString()}₮) — {unmatched.length ? 'эхлээд асуудалтай мөрүүдийг шийднэ үү' : 'мөнгө орсон эсэхийг шалгаарай'}
                         </summary>
                         <ul className="mt-1 pl-4 list-disc max-h-40 overflow-auto">
                           {unbacked.map((g, i) => (
@@ -1351,10 +1359,10 @@ export default function AdminEBilling() {
                                   ) : p.reason && <p className={`text-xs ${err ? 'text-red-600' : 'text-amber-800'}`}>⚠ {p.reason}</p>}
                                   {p.suspect && (
                                     <div className="flex flex-wrap gap-2">
-                                      <button onClick={() => { clearChoice(p.rowNo); setSamePay(s => new Set(s).add(p.rowNo)); }}
+                                      <button onClick={() => { clearChoice(p.rowNo); setSamePay(s => ({ ...s, [p.rowNo]: priorPays[p.priorIdx!].key })); }}
                                         className="text-[11px] px-2 py-0.5 rounded border border-amber-400 bg-white">Тийм — оруулахгүй</button>
                                       <button onClick={() => { clearChoice(p.rowNo); setForceNew(s => new Set(s).add(p.rowNo)); }}
-                                        className="text-[11px] px-2 py-0.5 rounded border bg-white text-blue-700">Үгүй, өөр төлбөр — бүртгэх</button>
+                                        className="text-[11px] px-2 py-0.5 rounded border bg-white text-blue-700">{p.resident ? 'Үгүй, өөр төлбөр — бүртгэх' : 'Үгүй, өөр айлынх'}</button>
                                     </div>
                                   )}
                                   {!p.resident && !err && !p.split && (
