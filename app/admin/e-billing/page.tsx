@@ -11,6 +11,7 @@ import ExpenseImport from './ExpenseImport';
 import { readStatementFile, STATEMENT_ACCEPT } from '@/app/lib/finance/statement-file';
 import { INCOME_CATEGORIES, guessIncomeCategory } from '@/app/lib/finance/expense-categories';
 import { payerKey, payerNameWords } from '@/app/lib/payments/payer-key';
+import { dayNum, findSuspects, reconcile, type CheckRow } from '@/app/lib/payments/statement-check';
 
 const getIncomeLabel = (c: string) => INCOME_CATEGORIES.find(x => x.value === c)?.label || 'Бусад орлого';
 
@@ -53,6 +54,12 @@ interface ParsedRow {
   incomeCat: string | null;
   /** «Би шилжүүлсэн» мэдэгдэл / гараар аль хэдийн бүртгэгдсэн төлбөртэй таарсан (давхар оруулахгүй) */
   priorDup: boolean;
+  /** Таарсан кодгүй төлбөрийн priorPays доторх байр */
+  priorIdx: number | null;
+  /** Энэ мөнгө өөр айлд / өөр дүнгээр аль хэдийн бүртгэгдсэн байж магадгүй — дарга сонгох хүртэл оруулахгүй */
+  suspect: boolean;
+  /** Файл дотроо давхардсан мөр (банкны дүнд нэг л удаа тооцно) */
+  fileDup: boolean;
   /** Мөрийн дугаар (харуулах) — хуваасан хэсэг бол «12.3» */
   label: string;
   /** ПОС-ын нэгтгэл / олон айлын нийлбэр гүйлгээг айл тус бүрийн мөр болгосон хэсэг */
@@ -63,8 +70,6 @@ interface ParsedRow {
 
 /** Хуулгын банкны кодгүйгээр өмнө бүртгэгдсэн төлбөр («Би шилжүүлсэн», гараар) — нэг мэдэгдэл = нэг бүлэг */
 interface PriorPay { resident_id: number; amount: number; day: string; label: string }
-
-const dayNum = (d: string) => Math.round(Date.parse(`${d}T00:00:00Z`) / 86400000);
 
 type ColumnKey = 'code' | 'amount' | 'date' | 'memo' | 'payer' | 'ref';
 
@@ -146,6 +151,10 @@ export default function AdminEBilling() {
   // rowNo → бусад орлогын ангилал ('' = айлын төлбөр, бусад орлого биш)
   const [otherInc, setOtherInc] = useState<Record<number, string>>({});
   const [priorPays, setPriorPays] = useState<PriorPay[]>([]);
+  /** Апп-д бүртгэсэн орлого өдрөөр — хуулгатай тулгахад */
+  const [appByDay, setAppByDay] = useState<Map<string, number>>(new Map());
+  /** Сэжигтэй мөрийг дарга «тэр төлбөр мөн» гэж баталсан — давхар оруулахгүй */
+  const [samePay, setSamePay] = useState<Set<number>>(new Set());
   /** Суралцсан илгээгч → айл (`resident_payer_links`). Тоотгүй QR гүйлгээг илгээгчийн дансаар таньна. */
   const [payerLinks, setPayerLinks] = useState<Map<string, { resident_id: number; ambiguous: boolean }>>(new Map());
   /** «Энэ өөр төлбөр» — мэдэгдэлтэй таарсан ч дарга бүртгэхийг сонгосон мөрүүд */
@@ -210,10 +219,12 @@ export default function AdminEBilling() {
       // хуваагдсан байж болох тул provider_txn_id-ийн угтвараар бүлэглэнэ.
       const groups = new Map<string, PriorPay>();
       type PayRow = { id: number; resident_id: number; amount: number; paid_at: string | null; created_at: string;
-        provider_txn_id: string | null; external_ref: string | null; description: string | null };
+        provider_txn_id: string | null; external_ref: string | null; description: string | null; status: string };
+      const byDay = new Map<string, number>();
+      const addDay = (day: string, amount: number) => byDay.set(day, (byDay.get(day) || 0) + amount);
       for (let from = 0; ; from += 1000) {
         const { data: pays } = await adminFrom('payments')
-          .select('id,resident_id,amount,paid_at,created_at,provider_txn_id,external_ref,description')
+          .select('id,resident_id,amount,paid_at,created_at,provider_txn_id,external_ref,description,status')
           .in('resident_id', ids).order('id', { ascending: true }).range(from, from + 999);
         const page = (pays as unknown as PayRow[]) || [];
         for (const p of page) {
@@ -227,6 +238,9 @@ export default function AdminEBilling() {
           }
           const cs = txnCodes(`${p.external_ref || ''} ${p.description || ''}`);
           for (const c of cs) codes.add(c);
+          // Цуцалсан төлбөрийн код нь дахин оруулахаас сэргийлнэ, харин мөнгө болон мэдэгдэл гэж тооцохгүй
+          if (p.status !== 'paid') continue;
+          addDay(localDay(p.paid_at || p.created_at), Number(p.amount) || 0);
           if (p.external_ref || cs.length) continue;
           const tx = p.provider_txn_id || '';
           const key = tx ? `${tx.split(':').slice(0, 2).join(':')}@${p.resident_id}` : `id:${p.id}`;
@@ -241,9 +255,13 @@ export default function AdminEBilling() {
       }
       setPriorPays([...groups.values()]);
       // Бусад орлого болгож бүртгэсэн мөрүүд (budget_items) — дахин оруулахгүй
-      const { data: incRefs } = await adminFrom('budget_items').select('external_ref')
+      const { data: incRefs } = await adminFrom('budget_items').select('external_ref,amount,paid_on')
         .eq('type', 'income').not('external_ref', 'is', null);
-      for (const r of (incRefs as unknown as { external_ref: string }[]) || []) refs.add(r.external_ref);
+      for (const r of (incRefs as unknown as { external_ref: string; amount: number; paid_on: string | null }[]) || []) {
+        refs.add(r.external_ref);
+        if (r.paid_on) addDay(r.paid_on, Number(r.amount) || 0);
+      }
+      setAppByDay(byDay);
       setExistingRefs(refs);
       setExistingCodes(codes);
     }
@@ -356,6 +374,7 @@ export default function AdminEBilling() {
       setRowErrors({});
       setOtherInc({});
       setForceNew(new Set());
+      setSamePay(new Set());
       setSplitN({});
       setPartAmt({});
       setView('all');
@@ -581,6 +600,7 @@ export default function AdminEBilling() {
           rowNo, label: v.label, code: '', amount, paidAt: null, memo: '', payer: '', externalRef: '',
           resident: null, matchedBy: null, candidates: [], duplicate: false,
           reason: 'Хэсгийн дүнг бичнэ үү', bankCode: null, incomeCat: null, priorDup: false, split: v.split, isPos: false,
+          priorIdx: null, suspect: false, fileDup: false,
         });
         continue;
       }
@@ -687,6 +707,7 @@ export default function AdminEBilling() {
       // Банкны кодгүйгээр аль хэдийн бүртгэгдсэн ижил айл, ижил дүн (гүйлгээнээс 3 хоног өмнө — 20 хоног хойш)
       let priorDup = false;
       let priorNote = '';
+      let priorIdx: number | null = null;
       if (!duplicate && resident && !forceNew.has(rowNo)) {
         const d = dayNum(localDay(paidAt || new Date().toISOString()));
         let best = -1;
@@ -699,6 +720,7 @@ export default function AdminEBilling() {
         }
         if (best >= 0) {
           usedPrior.add(best);
+          priorIdx = best;
           duplicate = true;
           priorDup = true;
           priorNote = `Аль хэдийн бүртгэгдсэн (${priorPays[best].label}, ${priorPays[best].day}) — дахин оруулахгүй`;
@@ -753,24 +775,71 @@ export default function AdminEBilling() {
         resident, matchedBy, candidates, duplicate, reason, bankCode: rowCode,
         // Зогсоол, түрээс гэх мэт утгатай бол автоматаар санал болгоно; дарга сольж/болиулж болно
         incomeCat: resident || v.split ? null : (otherInc[rowNo] !== undefined ? (otherInc[rowNo] || null) : guessIncomeCategory(memo)),
-        priorDup, label: v.label, split: v.split, isPos: !v.split && POS_RE.test(memo),
+        priorDup, priorIdx, suspect: false, fileDup: fileDuplicate, label: v.label, split: v.split, isPos: !v.split && POS_RE.test(memo),
       });
+    }
+
+    // Ижил мөнгө өөр байрны айлд эсвэл өөр дүнгээр аль хэдийн бүртгэгдсэн үү (ICTown 2026-12-30 аудит).
+    // Ижил айл + ижил дүнгээр тулгагдсаныг (usedPrior) хассаны дараа л шалгана.
+    const checkRows: CheckRow[] = out.flatMap(p => p.resident && !p.duplicate && !forceNew.has(p.rowNo) ? [{
+      key: p.rowNo, residentId: p.resident.id, apartment: p.resident.apartment, name: p.resident.name,
+      payer: p.payer, amount: p.amount, day: localDay(p.paidAt || new Date().toISOString()),
+    }] : []);
+    const suspects = findSuspects(checkRows, priorPays.flatMap((g, index) => {
+      const r = residentById.get(g.resident_id);
+      return r && !usedPrior.has(index)
+        ? [{ index, residentId: r.id, apartment: r.apartment, name: r.name, amount: g.amount, day: g.day }] : [];
+    }));
+    for (const p of out) {
+      const s = suspects.get(p.rowNo);
+      if (!s) continue;
+      const g = priorPays[s.priorIndex];
+      const owner = residentById.get(g.resident_id)!;
+      const what = `${[owner.building, owner.apartment].filter(Boolean).join(' ')} айлд ${g.amount.toLocaleString()}₮ (${g.label}, ${g.day})`;
+      p.priorIdx = s.priorIndex;
+      if (samePay.has(p.rowNo)) {
+        // Илгээгчийг буруу айлд суралцахгүйн тулд жинхэнэ айлыг нь тавина
+        p.resident = owner;
+        p.duplicate = true;
+        p.priorDup = true;
+        p.reason = `Аль хэдийн бүртгэгдсэн: ${what} — дахин оруулахгүй`;
+      } else {
+        p.suspect = true;
+        if (!rowErrors[p.rowNo]) p.reason = `Давхардал байж магадгүй: ${what} бүртгэгдсэн байна. Энэ мөнгө мөн үү?`;
+      }
     }
     return out;
   })();
 
   // Хуваалтын нийлбэр гүйлгээний дүнтэй тэнцэхгүй бол аль ч хэсгийг бүртгэхгүй
   const splitBad = (p: ParsedRow) => !!p.split && Math.abs(p.split.sum - p.split.total) >= 0.5;
-  const matched = parsed.filter(p => p.resident && !p.duplicate && !splitBad(p));
+  const matched = parsed.filter(p => p.resident && !p.duplicate && !p.suspect && !splitBad(p));
   // Бусад орлого (зогсоол, түрээс…) — айлд биш, СӨХ-ийн орлогод (budget_items type='income')
   const otherIncomeRows = parsed.filter(p => !p.resident && !p.duplicate && p.incomeCat);
-  const unmatched = parsed.filter(p => !p.duplicate && ((!p.resident && !p.incomeCat) || splitBad(p)));
+  const unmatched = parsed.filter(p => !p.duplicate && ((!p.resident && !p.incomeCat) || p.suspect || splitBad(p)));
   const duplicates = parsed.filter(p => p.duplicate);
   const matchedTotal = matched.reduce((s, p) => s + p.amount, 0);
-  const problemRows = parsed.filter(p => !p.duplicate && ((!p.resident && !p.incomeCat) || splitBad(p) || rowErrors[p.rowNo]));
+  const problemRows = parsed.filter(p => !p.duplicate && ((!p.resident && !p.incomeCat) || p.suspect || splitBad(p) || rowErrors[p.rowNo]));
+
+  // Банктай тулгах: хуулгын хугацаанд банк ↔ апп
+  const recon = reconcile(
+    parsed.filter(p => !p.fileDup).map(p => ({ day: p.paidAt ? localDay(p.paidAt) : null, amount: p.amount })), appByDay);
+  const reconAfter = recon ? recon.diff + matchedTotal + otherIncomeRows.reduce((s, p) => s + p.amount, 0) : 0;
+  // Апп-д бүртгэсэн ч энэ хуулгад таарах гүйлгээ нь олдоогүй кодгүй төлбөрүүд
+  const seenPriors = new Set(parsed.map(p => p.priorIdx));
+  const unbacked = recon ? priorPays.filter((g, i) => !seenPriors.has(i) && g.day >= recon.from && g.day <= recon.to) : [];
+  const unitLabel = (id: number) => {
+    const r = residents.find(x => x.id === id);
+    return r ? [r.building, r.apartment].filter(Boolean).join(' ') : '';
+  };
+  const clearChoice = (rowNo: number) => {
+    setForceNew(s => { const n = new Set(s); n.delete(rowNo); return n; });
+    setSamePay(s => { const n = new Set(s); n.delete(rowNo); return n; });
+  };
 
   const setFix = (rowNo: number, text: string) => {
     setFixes(s => ({ ...s, [rowNo]: text }));
+    clearChoice(rowNo); // айл солигдвол давхардлыг дахин шалгана
     setPicks(s => { const n = { ...s }; delete n[rowNo]; return n; });
     setRowErrors(s => { const n = { ...s }; delete n[rowNo]; return n; });
   };
@@ -796,7 +865,7 @@ export default function AdminEBilling() {
     if (!confirm(
       `${matched.length} гүйлгээ, нийт ${matchedTotal.toLocaleString()}₮ айлуудад бүртгэгдэнэ.\n` +
       (otherIncomeRows.length ? `${otherIncomeRows.length} гүйлгээ (${otherTotal.toLocaleString()}₮) СӨХ-ийн бусад орлогод (зогсоол, түрээс…) орно.\n` : '') +
-      (unmatched.length ? `${unmatched.length} мөр айл нь тодорхойгүй тул алгасна (засаад дараа нь оруулж болно).\n` : '') +
+      (unmatched.length ? `${unmatched.length} мөр айл нь тодорхойгүй эсвэл давхардсан байж болзошгүй тул алгасна (засаад дараа нь оруулж болно).\n` : '') +
       `\nТухайн айлуудын өр энэ дүнгээр хасагдана. Үргэлжлүүлэх үү?`
     )) return;
 
@@ -1121,9 +1190,36 @@ export default function AdminEBilling() {
                   </div>
                 </div>
 
+                {recon && (
+                  <div className={`text-xs rounded-lg px-3 py-2 mb-3 leading-relaxed border ${Math.abs(reconAfter) < 0.5 ? 'bg-green-50 border-green-200 text-green-800' : 'bg-amber-50 border-amber-200 text-amber-900'}`}>
+                    <p className="font-semibold">Банктай тулгах ({recon.from} – {recon.to})</p>
+                    <p>
+                      Банк: <b>{recon.bank.toLocaleString()}₮</b> · Апп: <b>{recon.app.toLocaleString()}₮</b> · Зөрүү: <b>{recon.diff.toLocaleString()}₮</b>
+                    </p>
+                    {reconAfter !== recon.diff && <p>Бэлэн мөрүүдийг бүртгэсний дараах зөрүү: <b>{reconAfter.toLocaleString()}₮</b></p>}
+                    <p>
+                      {Math.abs(reconAfter) < 0.5 ? '✓ Банктай таарна.' : reconAfter > 0
+                        ? 'Апп-д банкнаас илүү орлого байна: давхардсан, эсвэл банкинд ороогүй (бэлэн, QPay, өөр данс) төлбөр бий.'
+                        : 'Банкны зарим орлого апп-д бүртгэгдээгүй — доорх асуудалтай мөрүүдийг шийднэ үү.'}
+                    </p>
+                    {unbacked.length > 0 && (
+                      <details className="mt-1">
+                        <summary className="cursor-pointer">
+                          Хуулгад гүйлгээ нь олдоогүй {unbacked.length} төлбөр ({unbacked.reduce((s, g) => s + g.amount, 0).toLocaleString()}₮) — мөнгө орсон эсэхийг шалгаарай
+                        </summary>
+                        <ul className="mt-1 pl-4 list-disc max-h-40 overflow-auto">
+                          {unbacked.map((g, i) => (
+                            <li key={i}>{unitLabel(g.resident_id)} — {g.amount.toLocaleString()}₮, {g.day}, {g.label} бүртгэсэн</li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                  </div>
+                )}
+
                 {problemRows.length > 0 && (
                   <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-3 leading-relaxed">
-                    Шар мөрүүд айл нь тодорхойгүй тул <b>бүртгэгдэхгүй</b>, бусад нь бүртгэгдэнэ. Мөр бүрийн ард
+                    Шар мөрүүд айл нь тодорхойгүй эсвэл давхардсан байж болзошгүй тул <b>бүртгэгдэхгүй</b>, бусад нь бүртгэгдэнэ. Мөр бүрийн ард
                     шалтгаан бичигдсэн. QPay эсвэл утгагүй гүйлгээ бол тэр мөрний ард <b>байр, тоотыг</b> бичээрэй
                     (жнь <b>{scheme ? '2-1 602' : '602'}</b>), тэгвэл ногоон болж бүртгэгдэнэ.
                   </div>
@@ -1162,7 +1258,7 @@ export default function AdminEBilling() {
                         const hasFix = fixes[p.rowNo] !== undefined;
                         const showEditor = !p.duplicate && (!p.resident || !!err || hasFix || editing.has(p.rowNo));
                         const asIncome = !p.duplicate && !p.resident && !!p.incomeCat && !err;
-                        const bad = !p.duplicate && ((!p.resident && !p.incomeCat) || !!err || splitBad(p));
+                        const bad = !p.duplicate && ((!p.resident && !p.incomeCat) || p.suspect || !!err || splitBad(p));
                         const src = p.split?.srcRow ?? p.rowNo;
                         return (
                           <tr key={p.rowNo} className={`border-t align-top ${p.duplicate ? 'bg-gray-50 text-gray-400' : asIncome ? 'bg-green-50' : bad ? 'bg-amber-50' : ''}`}>
@@ -1189,7 +1285,7 @@ export default function AdminEBilling() {
                                 <div className="space-y-1">
                                   <span className="text-xs">{p.reason}</span>
                                   {p.priorDup && (
-                                    <button onClick={() => setForceNew(s => new Set(s).add(p.rowNo))}
+                                    <button onClick={() => { clearChoice(p.rowNo); setForceNew(s => new Set(s).add(p.rowNo)); }}
                                       className="block text-[11px] text-blue-600 hover:underline"
                                       title="Айл нэг сард хоёр удаа төлсөн гэх мэт — энэ гүйлгээ өөр мөнгө бол">
                                       Энэ өөр төлбөр — бүртгэх
@@ -1245,7 +1341,7 @@ export default function AdminEBilling() {
                                           className="ml-2 text-[11px] text-gray-400 hover:text-blue-600">✎ засах</button>
                                       )}
                                       {picks[p.rowNo] && !hasFix && (
-                                        <button onClick={() => setPicks(s => { const n = { ...s }; delete n[p.rowNo]; return n; })}
+                                        <button onClick={() => { clearChoice(p.rowNo); setPicks(s => { const n = { ...s }; delete n[p.rowNo]; return n; }); }}
                                           className="ml-1 text-[10px] text-gray-400 hover:text-red-500">✕ солих</button>
                                       )}
                                     </div>
@@ -1253,6 +1349,14 @@ export default function AdminEBilling() {
                                   {asIncome ? (
                                     <p className="text-xs text-green-800">💵 СӨХ-ийн бусад орлогод бүртгэнэ — айлын төлбөр биш</p>
                                   ) : p.reason && <p className={`text-xs ${err ? 'text-red-600' : 'text-amber-800'}`}>⚠ {p.reason}</p>}
+                                  {p.suspect && (
+                                    <div className="flex flex-wrap gap-2">
+                                      <button onClick={() => { clearChoice(p.rowNo); setSamePay(s => new Set(s).add(p.rowNo)); }}
+                                        className="text-[11px] px-2 py-0.5 rounded border border-amber-400 bg-white">Тийм — оруулахгүй</button>
+                                      <button onClick={() => { clearChoice(p.rowNo); setForceNew(s => new Set(s).add(p.rowNo)); }}
+                                        className="text-[11px] px-2 py-0.5 rounded border bg-white text-blue-700">Үгүй, өөр төлбөр — бүртгэх</button>
+                                    </div>
+                                  )}
                                   {!p.resident && !err && !p.split && (
                                     <select value={p.incomeCat || ''} onChange={e => setOtherInc(s => ({ ...s, [p.rowNo]: e.target.value }))}
                                       className={`text-xs border rounded px-1 py-0.5 bg-white max-w-[16rem] ${p.incomeCat ? 'border-green-400' : 'border-gray-300'}`}
