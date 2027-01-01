@@ -351,6 +351,12 @@ export default function PaymentsPage() {
   const paidBills = bills.filter(b => b.paid);
   const unpaidTotal = unpaidBills.reduce((s, b) => s + b.amount, 0);
 
+  // Өмнөх саруудын төлөгдсөн нэхэмжлэх. Үүнгүй бол сар солигдмогц «Төлсөн» жагсаалт
+  // хоосорч, өчигдөр төлсөн нь алга болсон мэт харагддаг байв.
+  const now = new Date();
+  const pastPaid = myInvoices.filter(i =>
+    i.status === 'paid' && i.year * 12 + i.month < now.getFullYear() * 12 + now.getMonth() + 1);
+
   // Сонгосон данс. СӨХ ганц данстай бол сонголт харагдахгүй — өмнөхтэй адил.
   const bankAccount = bankAccounts[Math.min(bankIdx, bankAccounts.length - 1)] || null;
 
@@ -612,7 +618,7 @@ export default function PaymentsPage() {
           )}
 
           {/* Төлсөн */}
-          {paidBills.length > 0 && (
+          {(paidBills.length > 0 || pastPaid.length > 0) && (
             <>
               <h2 className="text-sm font-semibold text-gray-500 mb-3">ТӨЛСӨН ✓</h2>
               <div className="space-y-2">
@@ -623,6 +629,18 @@ export default function PaymentsPage() {
                       <div className="flex-1">
                         <p className="font-medium text-sm text-gray-600">{bill.name}</p>
                         <p className="text-green-600 text-sm">{bill.amount.toLocaleString()}₮</p>
+                      </div>
+                      <span className="text-green-500 text-sm font-medium">Төлсөн ✓</span>
+                    </div>
+                  </div>
+                ))}
+                {pastPaid.map(inv => (
+                  <div key={`inv-${inv.id}`} className="rounded-xl p-3 border bg-green-50 border-green-200 opacity-75">
+                    <div className="flex items-center gap-3">
+                      <span className="text-xl">🏢</span>
+                      <div className="flex-1">
+                        <p className="font-medium text-sm text-gray-600">{inv.year} оны {inv.month}-р сар</p>
+                        <p className="text-green-600 text-sm">{Number(inv.amount).toLocaleString()}₮</p>
                       </div>
                       <span className="text-green-500 text-sm font-medium">Төлсөн ✓</span>
                     </div>

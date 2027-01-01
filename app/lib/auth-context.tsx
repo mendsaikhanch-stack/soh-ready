@@ -2,6 +2,7 @@
 
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { supabase } from './supabase';
+import { residentPastDebt } from './resident-debt';
 import type { User, Session } from '@supabase/supabase-js';
 
 interface UserProfile {
@@ -13,6 +14,8 @@ interface UserProfile {
   building: string | null;
   sokh_id: number;
   debt: number;
+  /** Нэхэмжлэхтэй айл эсэх — тийм бол өрийг нэхэмжлэхээс тооцно */
+  has_invoices: boolean;
   resident_type: string | null;
   household_size: number | null;
   move_in_date: string | null;
@@ -92,6 +95,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (error) profileUserIdRef.current = null; // дараагийн auth event дээр дахин оролдоно
 
     if (data) {
+      // Өр нь нэхэмжлэхээс: residents.debt хоцорч үлддэг (app/lib/resident-debt.ts)
+      const { data: invs, error: invError } = await supabase.from('invoices')
+        .select('year, month, amount, previous_balance, total_amount, paid_amount, status, due_date')
+        .eq('resident_id', data.id);
+      if (invError) profileUserIdRef.current = null;
       setProfile({
         id: data.id,
         name: data.name,
@@ -99,7 +107,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         apartment: data.apartment,
         building: data.building ?? null,
         sokh_id: data.sokh_id,
-        debt: data.debt,
+        debt: residentPastDebt(data.debt, invs || []),
+        has_invoices: !!invs?.length,
         resident_type: data.resident_type ?? null,
         household_size: data.household_size ?? null,
         move_in_date: data.move_in_date ?? null,
