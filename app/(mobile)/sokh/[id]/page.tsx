@@ -218,10 +218,8 @@ export default function SokhDashboard() {
     setMyRequests(reqDataRes.data || []);
 
     if (profile) {
-      // residents.debt нь зөвхөн cron-оор (auto_invoice_from-той СӨХ) шинэчлэгддэг.
-      // Өмнөх сарын төлөгдөөгүй нэхэмжлэх нь сар солигдмогц «0» болж харагдахгүйн
-      // тулд тэдгээрийн үлдэгдлийг тооцно (хугацаа хэтэрсэн нь debt-д аль хэдийн
-      // орсон байж болох тул нэмэхгүй, ихийг нь авна).
+      // Нэхэмжлэхтэй айлд өр нь зөвхөн нэхэмжлэхээс (residents.debt хоцорч үлддэг).
+      // Нэхэмжлэхгүй айлд хадгалсан эхний үлдэгдлийг харуулна.
       const now = new Date();
       const curKey = now.getFullYear() * 12 + now.getMonth() + 1;
       const open = ((myInvRes.data || []) as { year: number; month: number; amount: number; paid_amount: number | null }[]);
@@ -229,7 +227,7 @@ export default function SokhDashboard() {
       const pastUnpaid = open.filter(i => i.year * 12 + i.month < curKey).reduce((s, i) => s + leftOf(i), 0);
       // Айлаас нийлүүлж нэхнэ: өмнөх үлдэгдэл + энэ сарын нэхэмжлэх (төлбөр хуудастай ижил дүн)
       const curUnpaid = open.filter(i => i.year * 12 + i.month === curKey).reduce((s, i) => s + leftOf(i), 0);
-      const past = Math.max(Number(profile.debt) || 0, pastUnpaid);
+      const past = profile.has_invoices ? pastUnpaid : Number(profile.debt) || 0;
       setMyDebt(past + curUnpaid);
       setMyPastDebt(past);
       setElectricityBill(elecBillRes.data || null);
